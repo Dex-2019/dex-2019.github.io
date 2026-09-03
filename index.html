@@ -604,12 +604,13 @@ function modalImportarPersonal(){
     try{
       const data=await file.arrayBuffer();
       const wb=XLSX.read(data,{type:'array',cellDates:true});
-      let rows=[];
+      let parsed=null;
       for(const name of wb.SheetNames){
-        const r=XLSX.utils.sheet_to_json(wb.Sheets[name],{defval:'',raw:true});
-        if(r.length){rows=r;break;}
+        const p=leerFilasRobusto(wb.Sheets[name]);
+        if(p.rows.length && (!parsed || p.score>parsed.score || p.rows.length>parsed.rows.length)) parsed=p;
       }
-      if(!rows.length){alert('No encontré filas con datos en el archivo.');return;}
+      if(!parsed || !parsed.rows.length){alert('No encontré filas con datos en el archivo.');return;}
+      const rows=parsed.rows;
 
       const norm=s=>normalizarTexto(s);
       const byDni=new Map(state.employees.filter(e=>e.dni).map(e=>[norm(e.dni),e]));
@@ -1289,28 +1290,15 @@ function normalizarTexto(s){
   return String(s??'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim();
 }
 function normalizarTipoAusentismo(v){
-  const x=normalizarTexto(v);
+  const x=normalizarTexto(v).replace(/\s*[-_/]\s*/g,' ');
   const map={
-    'va':'Vacaciones anuales',
-    'vacaciones':'Vacaciones anuales',
-    'vacaciones anuales':'Vacaciones anuales',
-    'vacaciones anual':'Vacaciones anuales',
-    'vp':'Vacaciones profilácticas',
-    'vacaciones profilacticas':'Vacaciones profilácticas',
-    'vacaciones profilacticas':'Vacaciones profilácticas',
-    'incapacidad':'Incapacidad médica',
-    'incapacidad medica':'Incapacidad médica',
-    'incapacidad médica':'Incapacidad médica',
-    'maternidad':'Maternidad',
-    'permiso por dia':'Permiso por día',
-    'permiso por día':'Permiso por día',
-    'permiso dia':'Permiso por día',
-    'permiso no justificado':'Permiso NO justificado',
-    'permiso por horas':'Permiso por horas',
-    'permiso horas':'Permiso por horas',
-    'duelo':'Duelo',
-    'tiempo compensatorio':'Tiempo Compensatorio',
-    'tiempo compensatorio':'Tiempo Compensatorio'
+    'va':'Vacaciones anuales','vacaciones':'Vacaciones anuales','vacaciones anual':'Vacaciones anuales','vacaciones anuales':'Vacaciones anuales',
+    'vp':'Vacaciones profilácticas','vacaciones profilactica':'Vacaciones profilácticas','vacaciones profilacticas':'Vacaciones profilácticas',
+    'incapacidad':'Incapacidad médica','incapacidad medica':'Incapacidad médica','incapacidad médica':'Incapacidad médica',
+    'maternidad':'Maternidad','permiso por dia':'Permiso por día','permiso día':'Permiso por día','permiso dia':'Permiso por día',
+    'permiso no justificado':'Permiso NO justificado','permiso no justificada':'Permiso NO justificado',
+    'permiso por horas':'Permiso por horas','permiso horas':'Permiso por horas','horas':'Permiso por horas',
+    'duelo':'Duelo','tiempo compensatorio':'Tiempo Compensatorio'
   };
   return map[x] || String(v??'').trim();
 }
@@ -1322,34 +1310,94 @@ function excelDateToISO(v){
     if(d) return `${d.y}-${String(d.m).padStart(2,'0')}-${String(d.d).padStart(2,'0')}`;
   }
   const str=String(v).trim();
-  let m=str.match(/^(\\d{1,2})[\\/.-](\\d{1,2})[\\/.-](\\d{4})$/);
+  let m=str.match(/^(\d{1,2})[\\/.-](\d{1,2})[\\/.-](\d{4})$/);
   if(m) return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
-  m=str.match(/^(\\d{4})[\\/.-](\\d{1,2})[\\/.-](\\d{1,2})$/);
+  m=str.match(/^(\d{4})[\\/.-](\d{1,2})[\\/.-](\d{1,2})$/);
   if(m) return `${m[1]}-${m[2].padStart(2,'0')}-${m[3].padStart(2,'0')}`;
   const d=new Date(str);
   if(!isNaN(d)) return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
   return '';
 }
+
+// Normaliza encabezados para tolerar diferencias como "NOMBRE DEL EMPLEADO",
+// "TIPO DE AUSENTISMO", "FECHA INICIO", acentos, guiones, saltos de línea, etc.
+function normalizarEncabezado(s){
+  return normalizarTexto(s)
+    .replace(/[\n\r\t]+/g,' ')
+    .replace(/[^a-z0-9 ]+/g,' ')
+    .replace(/\s+/g,' ')
+    .trim();
+}
+function encabezadoCoincide(header, aliases){
+  const h=normalizarEncabezado(header);
+  if(!h) return false;
+  for(const a of aliases){
+    const x=normalizarEncabezado(a);
+    if(h===x || h.includes(x) || x.includes(h)) return true;
+  }
+  return false;
+}
+function detectarColumnas(headers){
+  const defs={
+    nombre:['nombre completo','nombre del empleado','nombre empleado','empleado','colaborador','trabajador','personal','nombre'],
+    dni:['dni','identidad','documento nacional de identidad','numero de identidad','número de identidad','documento'],
+    tipo:['tipo de ausentismo','tipo ausentismo','ausentismo','tipo de ausencia','tipo ausencia','ausencia','motivo','concepto','codigo ausentismo','código ausentismo','codigo','código','tipo'],
+    fi:['fecha inicio','fecha de inicio','fecha inicial','desde','inicio','fecha desde','del'],
+    ff:['fecha fin','fecha de fin','fecha final','hasta','fin','fecha hasta','al'],
+    fecha:['fecha','dia','día','fecha ausencia','fecha permiso'],
+    horas:['horas permiso','horas de permiso','horas','hrs','hrs permiso'],
+    dep:['departamento','area','área','unidad','servicio']
+  };
+  const out={};
+  for(const [campo,aliases] of Object.entries(defs)){
+    out[campo]=headers.findIndex(h=>encabezadoCoincide(h,aliases));
+  }
+  return out;
+}
+function leerFilasRobusto(sheet){
+  const matriz=XLSX.utils.sheet_to_json(sheet,{header:1,defval:'',raw:true,blankrows:false});
+  if(!matriz.length) return {rows:[],headers:[],columnas:{},headerRow:-1};
+  let mejor={score:-1,index:0,columnas:{}};
+  const limite=Math.min(matriz.length,30);
+  for(let i=0;i<limite;i++){
+    const headers=(matriz[i]||[]).map(x=>String(x??''));
+    const columnas=detectarColumnas(headers);
+    const score=['nombre','dni','tipo','fi','ff','fecha','horas','dep'].reduce((n,k)=>n+(columnas[k]>=0?1:0),0);
+    if(score>mejor.score) mejor={score,index:i,columnas};
+  }
+  const headers=(matriz[mejor.index]||[]).map(x=>String(x??''));
+  const rows=matriz.slice(mejor.index+1).map(arr=>{
+    const obj={}; headers.forEach((h,i)=>{ if(h.trim()) obj[h]=arr[i]??''; }); return obj;
+  }).filter(r=>Object.values(r).some(v=>String(v??'').trim()!==''));
+  return {rows,headers,columnas:mejor.columnas,headerRow:mejor.index,score:mejor.score};
+}
+function valorColumna(row, headers, index){
+  return index>=0 && headers[index]!==undefined ? row[headers[index]] : '';
+}
 function buscarCol(row,nombres){
   const keys=Object.keys(row);
   for(const n of nombres){
-    const key=keys.find(k=>normalizarTexto(k)===normalizarTexto(n));
+    const key=keys.find(k=>normalizarEncabezado(k)===normalizarEncabezado(n));
+    if(key!==undefined) return row[key];
+  }
+  for(const n of nombres){
+    const key=keys.find(k=>encabezadoCoincide(k,[n]));
     if(key!==undefined) return row[key];
   }
   return '';
 }
+
 function modalImportarMes(){
   openModal(`
     <h3>Importar ausentismo mensual</h3>
     <div class="import-note">
-      Puedes importar <strong>cualquier mes de 2026, desde enero en adelante</strong>. Las cargas son acumulativas: los meses anteriores se conservan y el mismo registro no se duplica. El sistema busca columnas como <strong>Empleado, Ausentismo/Tipo, Desde/Fecha Inicio, Hasta/Fecha Fin, Horas y Departamento</strong>.
-      También reconoce <strong>VA</strong>, <strong>VP</strong>, Incapacidad, Maternidad, Permiso por día, etc.
-      Los registros existentes no se duplican.
+      Puedes importar <strong>cualquier mes de 2026, desde enero en adelante</strong>. Las cargas son acumulativas y los registros existentes no se duplican.
+      El sistema ahora detecta automáticamente la fila de encabezados y acepta nombres de columnas como <strong>Nombre del empleado, Tipo de ausentismo, Fecha inicio, Fecha fin, Horas, DNI y Departamento</strong>, aunque tengan acentos o palabras adicionales.
     </div>
     <form id="formImportarMes">
       <div class="field"><label>Archivo del mes</label><input required type="file" id="archivoAusentismo" accept=".xlsx,.xls,.csv"></div>
       <div class="field"><label>Mes de referencia (opcional)</label><input type="month" name="mes" value="${todayISO().slice(0,7)}"></div>
-      <div class="field-note">Si el archivo tiene varias hojas, se usará la primera hoja con datos. Para permisos por horas se tomará la columna Horas.</div>
+      <div class="field-note">Si el archivo tiene títulos antes de la tabla, el sistema intentará encontrar automáticamente la fila de encabezados.</div>
       <div class="modal-actions">
         <button type="button" class="btn" onclick="closeModal()">Cancelar</button>
         <button type="submit" class="btn btn-primary">Importar y actualizar dashboard</button>
@@ -1363,58 +1411,68 @@ function modalImportarMes(){
     try{
       const data=await file.arrayBuffer();
       const wb=XLSX.read(data,{type:'array',cellDates:true});
-      let rows=[];
+      let parsed=null;
       for(const name of wb.SheetNames){
-        const sh=wb.Sheets[name];
-        const r=XLSX.utils.sheet_to_json(sh,{defval:'',raw:true});
-        if(r.length){rows=r;break;}
+        const p=leerFilasRobusto(wb.Sheets[name]);
+        if(p.rows.length && (!parsed || p.score>parsed.score || p.rows.length>parsed.rows.length)) parsed=p;
       }
-      if(!rows.length){alert('No encontré filas con datos en el archivo.');return;}
+      if(!parsed || !parsed.rows.length){alert('No encontré filas con datos en el archivo.');return;}
+      const rows=parsed.rows, headers=parsed.headers, c=parsed.columnas;
+      if(c.nombre<0 && c.dni<0){
+        alert('No pude identificar la columna de empleado. Busca una columna como Nombre, Nombre del empleado, Empleado, Colaborador o DNI.');return;
+      }
+      if(c.tipo<0){
+        alert('No pude identificar la columna de tipo de ausentismo. Busca una columna como Tipo de ausentismo, Ausentismo, Tipo, Motivo o Concepto.');return;
+      }
 
       const norm=s=>normalizarTexto(s);
-      const nameToId=new Map(state.employees.map(e=>[norm(e.nombre),e.id]));
+      const byDni=new Map(state.employees.filter(e=>e.dni).map(e=>[norm(e.dni),e.id]));
+      const byName=new Map(state.employees.map(e=>[norm(e.nombre),e.id]));
       let empleadosCreados=0, ausCreadas=0, duplicadas=0, omitidas=0;
 
-      // Primera pasada: crear empleados que no existan.
+      // Crear empleados faltantes. Si existe DNI, se usa antes que el nombre.
       for(const row of rows){
-        const nombre=String(buscarCol(row,['nombre','empleado','colaborador','personal','nombre completo'])).trim();
-        if(!nombre) continue;
-        const key=norm(nombre);
-        if(nameToId.has(key)) continue;
+        const nombre=String(valorColumna(row,headers,c.nombre)).trim();
+        const dni=String(valorColumna(row,headers,c.dni)).trim();
+        const dep=String(valorColumna(row,headers,c.dep)).trim();
+        if(!nombre && !dni) continue;
+        const existente=(dni && byDni.get(norm(dni))) || (nombre && byName.get(norm(nombre)));
+        if(existente) continue;
         state.expCounter+=1;
-        const dep=String(buscarCol(row,['departamento','area','área','unidad','servicio'])).trim();
-        const nuevo={id:uid(),expediente:state.expCounter,dni:'',
-          nombre,puestoFuncional:'Por definir',puestoNominal:'Por definir',departamento:dep||'Por definir',
-          fechaIngreso:null,tipoContrato:'Permanencia',categoriaVacacional:'General',
-          fechaFinContrato:null,gerenciaAdministrativa:null,numeroPuesto:null,grupo:null,nivel:null,
-          sueldo:null,numeroContrato:null,estado:'Activo',fechaBaja:null,motivoBaja:null,
-          diasProfilacticos:0,ajusteVacacional:0};
-        state.employees.push(nuevo); nameToId.set(key,nuevo.id); empleadosCreados++;
+        const nuevo={id:uid(),expediente:state.expCounter,dni:dni||'',nombre:nombre||'Sin nombre',
+          puestoFuncional:'Por definir',puestoNominal:'Por definir',departamento:dep||'Por definir',fechaIngreso:null,tipoContrato:'Permanencia',categoriaVacacional:'General',
+          fechaFinContrato:null,gerenciaAdministrativa:null,numeroPuesto:null,grupo:null,nivel:null,sueldo:null,numeroContrato:null,estado:'Activo',fechaBaja:null,motivoBaja:null,diasProfilacticos:0,ajusteVacacional:0};
+        state.employees.push(nuevo);
+        if(dni) byDni.set(norm(dni),nuevo.id);
+        if(nombre) byName.set(norm(nombre),nuevo.id);
+        empleadosCreados++;
       }
       await saveKey('employees',state.employees);
       await saveKey('expCounter',state.expCounter);
 
       const existing=new Set(state.absences.map(a=>`${a.employeeId}|${a.tipo}|${a.fechaInicio}|${a.fechaFin}|${a.horas||''}`));
       for(const row of rows){
-        const nombre=String(buscarCol(row,['nombre','empleado','colaborador','personal','nombre completo'])).trim();
-        if(!nombre){omitidas++;continue;}
-        const empId=nameToId.get(norm(nombre));
+        const nombre=String(valorColumna(row,headers,c.nombre)).trim();
+        const dni=String(valorColumna(row,headers,c.dni)).trim();
+        const empId=(dni && byDni.get(norm(dni))) || (nombre && byName.get(norm(nombre)));
         if(!empId){omitidas++;continue;}
-        const tipo=normalizarTipoAusentismo(buscarCol(row,['tipo','ausentismo','ausencia','motivo','concepto','código','codigo']));
+
+        const tipo=normalizarTipoAusentismo(valorColumna(row,headers,c.tipo));
         if(!ABSENCE_TYPES.includes(tipo)){omitidas++;continue;}
-        let fi=excelDateToISO(buscarCol(row,['fecha inicio','fechainicio','desde','inicio','fecha desde']));
-        let ff=excelDateToISO(buscarCol(row,['fecha fin','fechafin','hasta','fin','fecha hasta']));
-        let horas=Number(buscarCol(row,['horas','hrs','horas permiso']))||null;
-        if(tipo==='Permiso por horas' && !fi) fi=excelDateToISO(buscarCol(row,['fecha']));
-        if(tipo==='Permiso por horas' && !ff) ff=fi;
-        if(!fi) {omitidas++;continue;}
+
+        let fi=excelDateToISO(valorColumna(row,headers,c.fi));
+        let ff=excelDateToISO(valorColumna(row,headers,c.ff));
+        const fechaUnica=excelDateToISO(valorColumna(row,headers,c.fecha));
+        if(!fi && fechaUnica) fi=fechaUnica;
+        if(!ff && fechaUnica) ff=fechaUnica;
+        let horas=Number(String(valorColumna(row,headers,c.horas)).replace(',','.'))||null;
+        if(tipo==='Permiso por horas' && !fi) { omitidas++; continue; }
+        if(!fi){omitidas++;continue;}
         if(!ff) ff=fi;
         if(ff<fi){const tmp=fi;fi=ff;ff=tmp;}
-        if(tipo==='Permiso por horas'){
-          if(horas>6){horas=null; /* se convierte en día completo abajo */}
-        }
-        const dias=(tipo==='Permiso por horas' && horas) ? 0 : (VACATION_TYPES.includes(tipo)?businessDaysBetween(fi,ff):daysBetween(fi,ff));
+        if(tipo==='Permiso por horas' && horas>6) horas=null;
         const finalTipo=(tipo==='Permiso por horas' && !horas) ? 'Permiso por día' : tipo;
+        const dias=(finalTipo==='Permiso por horas' && horas) ? 0 : (VACATION_TYPES.includes(finalTipo)?businessDaysBetween(fi,ff):daysBetween(fi,ff));
         const key=`${empId}|${finalTipo}|${fi}|${ff}|${horas||''}`;
         if(existing.has(key)){duplicadas++;continue;}
         state.absences.push({id:uid(),employeeId:empId,tipo:finalTipo,fechaInicio:fi,fechaFin:ff,dias,horas,nota:`Importado desde ${file.name}`,createdAt:todayISO()});
@@ -1422,7 +1480,7 @@ function modalImportarMes(){
       }
       await saveKey('absences',state.absences);
       closeModal(); renderAll();
-      alert(`Importación completa.\n\nEmpleados nuevos: ${empleadosCreados}\nAusencias nuevas: ${ausCreadas}\nRegistros duplicados omitidos: ${duplicadas}\nFilas omitidas/no reconocidas: ${omitidas}`);
+      alert(`Importación completa.\n\nHoja detectada: ${parsed.headerRow+1}\nEmpleados nuevos: ${empleadosCreados}\nAusencias nuevas: ${ausCreadas}\nRegistros duplicados omitidos: ${duplicadas}\nFilas omitidas/no reconocidas: ${omitidas}`);
     }catch(err){
       console.error(err);
       alert('No se pudo leer el archivo. Verifica que sea un Excel/CSV con encabezados y fechas válidas.');
