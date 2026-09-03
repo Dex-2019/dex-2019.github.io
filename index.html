@@ -351,6 +351,12 @@ td.num{text-align:right; font-family:var(--font-mono);}
 .autocomplete-empty{padding:9px 12px; font-size:12.5px; color:var(--ink-faint);}
 .modal-actions{display:flex; justify-content:flex-end; gap:10px; margin-top:20px; padding-top:16px; border-top:1px solid var(--line-soft);}
 
+
+/* ---------- ficha personal actualizada ---------- */
+.ficha-grid{grid-template-columns:repeat(3,1fr);}
+@media(max-width:900px){.ficha-grid{grid-template-columns:repeat(2,1fr);}}
+@media(max-width:600px){.ficha-grid{grid-template-columns:1fr;}}
+
 /* ---------- indicators ---------- */
 .indicator-card{
   background:var(--card); border:1px solid var(--line); border-radius:var(--radius);
@@ -499,7 +505,8 @@ const state = {
   filterAusEmp:'Todos',
   filterAusTipo:'Todos',
   importMonth:'',
-  lastImport:null
+  lastImport:null,
+  indicatorMonth:todayISO().slice(0,7)
 };
 
 const ABSENCE_TYPES = [
@@ -585,102 +592,162 @@ function modalImportarPersonal(){
   openModal(`
     <h3>Actualizar personal</h3>
     <div class="import-note">
-      Sube el archivo actualizado de empleados. El sistema identifica primero por <strong>DNI</strong> y, si no existe, por <strong>nombre</strong>. Los empleados que ya existen se <strong>actualizan sin duplicarse</strong>; los nuevos se agregan con un nuevo expediente.
-      Los datos que no vengan en el archivo se conservan tal como están.
+      <strong>La actualización se hará tomando el Excel como listado maestro de personal activo.</strong>
+      Cada fila crea o actualiza una ficha. La coincidencia se realiza primero por <strong>DNI</strong> y, si no existe, por <strong>nombre completo</strong>.
+      <br><br>
+      <strong>Importante:</strong> cualquier persona que actualmente esté en el sistema y <strong>no aparezca en el Excel será dada de baja automáticamente</strong>. No se elimina su expediente ni su historial de ausentismo.
     </div>
     <form id="formImportarPersonal">
-      <div class="field"><label>Archivo actualizado de empleados</label><input required type="file" id="archivoPersonal" accept=".xlsx,.xls,.csv"></div>
-      <div class="field-note">Columnas reconocidas: DNI, Nombre, Puesto funcional, Puesto nominal, Departamento, Fecha de ingreso, Tipo de contrato, Estado, Fecha fin de contrato, Gerencia administrativa, Número de puesto, Grupo, Nivel, Sueldo y Número de contrato.</div>
+      <div class="field"><label>Archivo maestro de personal</label><input required type="file" id="archivoPersonal" accept=".xlsx,.xls,.csv"></div>
+      <div class="field-note">
+        Columnas esperadas: <strong>Nombre completo, DNI, Cargo, Dependencia, Modalidad, Fecha de inicio, Fecha de finalización, Salario y Gerencia/region</strong>.
+        Se aceptan pequeñas variaciones de mayúsculas, tildes y separadores en los encabezados.
+      </div>
       <div class="modal-actions">
         <button type="button" class="btn" onclick="closeModal()">Cancelar</button>
         <button type="submit" class="btn btn-primary">Actualizar personal</button>
       </div>
     </form>
   `);
+
   document.getElementById('formImportarPersonal').addEventListener('submit', async ev=>{
     ev.preventDefault();
     const file=document.getElementById('archivoPersonal').files[0];
     if(!file){alert('Selecciona un archivo.');return;}
+
     try{
       const data=await file.arrayBuffer();
       const wb=XLSX.read(data,{type:'array',cellDates:true});
       let parsed=null;
+
       for(const name of wb.SheetNames){
         const p=leerFilasRobusto(wb.Sheets[name]);
         if(p.rows.length && (!parsed || p.score>parsed.score || p.rows.length>parsed.rows.length)) parsed=p;
       }
-      if(!parsed || !parsed.rows.length){alert('No encontré filas con datos en el archivo.');return;}
-      const rows=parsed.rows;
 
+      if(!parsed || !parsed.rows.length){
+        alert('No encontré filas con datos en el archivo.');
+        return;
+      }
+
+      const rows=parsed.rows;
       const norm=s=>normalizarTexto(s);
       const byDni=new Map(state.employees.filter(e=>e.dni).map(e=>[norm(e.dni),e]));
-      const byName=new Map(state.employees.map(e=>[norm(e.nombre),e]));
-      let nuevos=0, actualizados=0, sinCambios=0, omitidas=0;
+      const byName=new Map(state.employees.filter(e=>e.nombre).map(e=>[norm(e.nombre),e]));
+      const importedIds=new Set();
+      let nuevos=0, actualizados=0, sinCambios=0, omitidas=0, dadosDeBaja=0;
 
       const valor=(row,names)=>buscarCol(row,names);
-      const texto=(row,names)=>String(valor(row,names)||'').trim();
+      const texto=(row,names)=>String(valor(row,names)??'').trim();
       const fecha=(row,names)=>excelDateToISO(valor(row,names));
       const numero=(row,names)=>{
         const v=valor(row,names);
         if(v===''||v===null||v===undefined) return null;
-        const n=Number(v); return Number.isFinite(n)?n:null;
+        const n=Number(String(v).replace(/,/g,''));
+        return Number.isFinite(n)?n:null;
       };
 
       for(const row of rows){
-        const nombre=texto(row,['nombre','empleado','colaborador','personal','nombre completo']);
+        const nombre=texto(row,['nombre completo','nombre','empleado','colaborador','personal']);
         const dni=texto(row,['dni','identidad','documento','documento nacional de identidad','numero de identidad','número de identidad']);
-        if(!nombre && !dni){omitidas++;continue;}
+
+        if(!nombre && !dni){ omitidas++; continue; }
 
         let emp=(dni && byDni.get(norm(dni))) || (nombre && byName.get(norm(nombre)));
         let esNuevo=false;
+
         if(!emp){
           state.expCounter+=1;
-          emp={id:uid(),expediente:state.expCounter,dni:dni||'',nombre:nombre||'Sin nombre',
-            puestoFuncional:'Por definir',puestoNominal:'Por definir',departamento:'Por definir',fechaIngreso:null,
-            tipoContrato:'Permanencia',categoriaVacacional:'General',fechaFinContrato:null,gerenciaAdministrativa:null,
-            numeroPuesto:null,grupo:null,nivel:null,sueldo:null,numeroContrato:null,estado:'Activo',fechaBaja:null,motivoBaja:null,
-            diasProfilacticos:0,ajusteVacacional:0};
-          state.employees.push(emp); esNuevo=true; nuevos++;
+          emp={
+            id:uid(), expediente:state.expCounter,
+            dni:dni||'', nombre:nombre||'Sin nombre',
+            puestoFuncional:'Por definir', puestoNominal:'Por definir',
+            departamento:'Por definir', modalidad:'Por definir',
+            fechaIngreso:null, fechaFinContrato:null,
+            gerenciaRegion:null, sueldo:null,
+            tipoContrato:'Por definir', categoriaVacacional:'General',
+            estado:'Activo', fechaBaja:null, motivoBaja:null,
+            diasProfilacticos:0, ajusteVacacional:0
+          };
+          state.employees.push(emp);
+          esNuevo=true;
+          nuevos++;
         }
 
-        let cambio=false;
-        const set=(field,val)=>{
-          if(val!=='' && val!==null && val!==undefined && val!==emp[field]){ emp[field]=val; cambio=true; }
-        };
-        set('nombre', nombre);
-        set('dni', dni);
-        set('puestoFuncional', texto(row,['puesto funcional','puesto_funcional','puesto funcional actual','cargo funcional']));
-        set('puestoNominal', texto(row,['puesto nominal','puesto_nominal','cargo nominal']));
-        set('departamento', texto(row,['departamento','area','área','unidad','servicio']));
-        set('fechaIngreso', fecha(row,['fecha de ingreso','fecha ingreso','fecha_ingreso','ingreso']));
-        set('tipoContrato', texto(row,['tipo de contrato','tipo contrato','contrato']));
-        set('categoriaVacacional', texto(row,['categoria vacacional','categoría vacacional','categoria','categoría']));
-        set('fechaFinContrato', fecha(row,['fecha fin de contrato','fin de contrato','fecha fin','fecha_fin_contrato']));
-        set('gerenciaAdministrativa', texto(row,['gerencia administrativa','gerencia']));
-        set('numeroPuesto', texto(row,['numero de puesto','número de puesto','numero puesto','número puesto']));
-        set('grupo', texto(row,['grupo','grupo nivel']));
-        set('nivel', texto(row,['nivel']));
-        const sueldo=numero(row,['sueldo','salario']); if(sueldo!==null) set('sueldo',sueldo);
-        set('numeroContrato', texto(row,['numero de contrato','número de contrato','numero contrato','número contrato']));
-        const estado=texto(row,['estado','estatus','situacion','situación']); if(estado) set('estado',estado);
-        set('fechaBaja', fecha(row,['fecha de baja','fecha baja']));
-        set('motivoBaja', texto(row,['motivo de baja','motivo baja']));
+        const before=JSON.stringify([
+          emp.nombre,emp.dni,emp.puestoFuncional,emp.departamento,emp.modalidad,
+          emp.fechaIngreso,emp.fechaFinContrato,emp.sueldo,emp.gerenciaRegion,emp.estado
+        ]);
 
-        if(!esNuevo && cambio) actualizados++; else if(!esNuevo) sinCambios++;
+        emp.nombre = nombre || emp.nombre;
+        emp.dni = dni || emp.dni || '';
+
+        const cargo=texto(row,['cargo','puesto funcional','puesto_funcional','puesto funcional actual','cargo funcional','puesto nominal']);
+        const dependencia=texto(row,['dependencia','departamento','area','área','unidad','servicio']);
+        const modalidad=texto(row,['modalidad','tipo de contrato','tipo contrato','contrato']);
+        const fechaInicio=fecha(row,['fecha de inicio','fecha inicio','fecha de ingreso','fecha ingreso','fecha_ingreso','ingreso']);
+        const fechaFin=fecha(row,['fecha de finalización','fecha finalizacion','fecha de finalización del contrato','fecha fin de contrato','fin de contrato','fecha fin','fecha_fin_contrato']);
+        const salario=numero(row,['salario','sueldo']);
+        const gerencia=texto(row,['gerencia/region','gerencia/region','gerencia / region','gerencia / región','gerencia','region','región']);
+
+        if(cargo) { emp.puestoFuncional=cargo; emp.puestoNominal=cargo; }
+        if(dependencia) emp.departamento=dependencia;
+        if(modalidad) { emp.modalidad=modalidad; emp.tipoContrato=modalidad; }
+        if(fechaInicio) emp.fechaIngreso=fechaInicio;
+        emp.fechaFinContrato=fechaFin || null;
+        if(salario!==null) emp.sueldo=salario;
+        if(gerencia) { emp.gerenciaRegion=gerencia; emp.gerenciaAdministrativa=gerencia; }
+
+        // Una persona incluida en el Excel queda activa (o interinato si la modalidad lo indica).
+        emp.estado = /interinato/i.test(emp.modalidad||'') ? 'Interinato' : 'Activo';
+        emp.fechaBaja = null;
+        emp.motivoBaja = null;
+
+        importedIds.add(emp.id);
         if(emp.dni) byDni.set(norm(emp.dni),emp);
         if(emp.nombre) byName.set(norm(emp.nombre),emp);
+
+        const after=JSON.stringify([
+          emp.nombre,emp.dni,emp.puestoFuncional,emp.departamento,emp.modalidad,
+          emp.fechaIngreso,emp.fechaFinContrato,emp.sueldo,emp.gerenciaRegion,emp.estado
+        ]);
+
+        if(!esNuevo){
+          if(before!==after) actualizados++;
+          else sinCambios++;
+        }
       }
+
+      // El Excel es el listado maestro: los que no aparecen quedan dados de baja.
+      state.employees.forEach(emp=>{
+        if(!importedIds.has(emp.id) && emp.estado!=='Baja'){
+          emp.estado='Baja';
+          emp.fechaBaja=todayISO();
+          emp.motivoBaja='No incluido en el listado maestro de personal importado';
+          dadosDeBaja++;
+        }
+      });
 
       await saveKey('employees',state.employees);
       await saveKey('expCounter',state.expCounter);
-      closeModal(); renderAll();
-      alert(`Actualización completa.\n\nEmpleados nuevos: ${nuevos}\nEmpleados actualizados: ${actualizados}\nSin cambios: ${sinCambios}\nFilas omitidas: ${omitidas}`);
+
+      closeModal();
+      renderAll();
+
+      alert(`Actualización completa.
+
+Empleados nuevos: ${nuevos}
+Empleados actualizados: ${actualizados}
+Sin cambios: ${sinCambios}
+Dados de baja automáticamente: ${dadosDeBaja}
+Filas omitidas: ${omitidas}`);
     }catch(err){
       console.error(err);
-      alert('No fue posible procesar el archivo. Verifica que sea un Excel/CSV válido y que tenga al menos Nombre o DNI.');
+      alert('No fue posible procesar el archivo. Verifica que sea un Excel/CSV válido y que contenga las 9 columnas de personal.');
     }
   });
 }
+
 
 /* ======================= UTILIDADES ======================= */
 function uid(){ return Math.random().toString(36).slice(2,10)+Date.now().toString(36).slice(-4); }
@@ -1002,19 +1069,22 @@ function pageDashboard(){
 function pagePersonal(){
   let list = state.employees.slice().sort((a,b)=>b.expediente-a.expediente);
   if(state.filterEstado!=='Todos') list = list.filter(e=>e.estado===state.filterEstado);
-  if(state.searchTerm) list = list.filter(e=> (e.nombre+' '+(e.dni||'')+' '+(e.puestoFuncional||'')+' '+(e.puestoNominal||'')+' '+e.departamento).toLowerCase().includes(state.searchTerm.toLowerCase()));
+  if(state.searchTerm) list = list.filter(e=>
+    (e.nombre+' '+(e.dni||'')+' '+(e.puestoFuncional||'')+' '+(e.departamento||'')+' '+(e.modalidad||'')+' '+(e.gerenciaRegion||''))
+    .toLowerCase().includes(state.searchTerm.toLowerCase())
+  );
 
   return `
   <div class="topbar">
-    <div><div class="eyebrow">${activeEmployees().length} activos · ${state.employees.length} en total</div><h2>Expedientes de personal</h2></div>
+    <div><div class="eyebrow">${activeEmployees().length} activos · ${state.employees.length} en total</div><h2>Fichas de personal</h2></div>
     <div class="topbar-actions">
-      <button class="btn" id="btnImportarPersonal">↑ Actualizar personal (Excel)</button>
+      <button class="btn" id="btnImportarPersonal">↑ Actualizar empleados (Excel)</button>
       <button class="btn btn-primary" id="btnNuevoEmpleado">+ Dar de alta</button>
     </div>
   </div>
 
   <div class="toolbar">
-    <input type="text" id="searchEmp" placeholder="Buscar por nombre, puesto o departamento…" value="${state.searchTerm}">
+    <input type="text" id="searchEmp" placeholder="Buscar por nombre, DNI, cargo, dependencia o gerencia…" value="${state.searchTerm}">
     <select id="filterEstado">
       ${['Todos','Activo','Licencia','Interinato','Baja'].map(s=>`<option ${state.filterEstado===s?'selected':''}>${s}</option>`).join('')}
     </select>
@@ -1024,22 +1094,22 @@ function pagePersonal(){
     <div class="table-wrap">
     <table>
       <thead><tr>
-        <th>Expediente</th><th>Nombre</th><th>DNI</th><th>Puesto funcional</th><th>Puesto nominal</th><th>Departamento</th>
-        <th>Ingreso</th><th>Antigüedad</th><th>Estado</th><th>Saldo vacac.</th><th></th>
+        <th>Nombre completo</th><th>DNI</th><th>Cargo</th><th>Dependencia</th><th>Modalidad</th>
+        <th>Fecha inicio</th><th>Fecha finalización</th><th>Salario</th><th>Gerencia / región</th><th>Estado</th><th></th>
       </tr></thead>
       <tbody>
         ${list.length? list.map(e=>`
         <tr>
-          <td class="mono">${expFmt(e.expediente)}</td>
-          <td>${e.nombre}</td>
+          <td><strong>${e.nombre}</strong></td>
           <td class="mono">${e.dni||'—'}</td>
-          <td>${e.puestoFuncional||'—'}</td>
-          <td>${e.puestoNominal||'—'}</td>
-          <td>${e.departamento}</td>
+          <td>${e.puestoFuncional||e.puestoNominal||'—'}</td>
+          <td>${e.departamento||'—'}</td>
+          <td>${e.modalidad||e.tipoContrato||'—'}</td>
           <td class="mono">${fmtDate(e.fechaIngreso)}</td>
-          <td>${e.estado==='Baja'?'—':antiguedadTxt(e.fechaIngreso)}</td>
+          <td class="mono">${fmtDate(e.fechaFinContrato)}</td>
+          <td class="num">${e.sueldo!==null && e.sueldo!==undefined ? Number(e.sueldo).toLocaleString('es-HN',{minimumFractionDigits:2,maximumFractionDigits:2}) : '—'}</td>
+          <td>${e.gerenciaRegion||e.gerenciaAdministrativa||'—'}</td>
           <td><span class="stamp stamp-${e.estado.toLowerCase()}">${e.estado}</span></td>
-          <td class="num">${e.estado==='Baja'?'—':saldoAnual(e)}</td>
           <td><button class="btn btn-ghost btn-sm" data-verficha="${e.id}">Ver ficha</button></td>
         </tr>`).join('') : `<tr><td colspan="11"><div class="empty-note">Ningún expediente coincide. Prueba con otro filtro o da de alta al primer colaborador.</div></td></tr>`}
       </tbody>
@@ -1056,45 +1126,39 @@ function pageFicha(empId){
 
   return `
   <div class="topbar">
-    <div><div class="eyebrow"><span id="volverPersonal" style="cursor:pointer; text-decoration:underline;">← Personal</span></div><h2>Ficha del expediente</h2></div>
+    <div><div class="eyebrow"><span id="volverPersonal" style="cursor:pointer; text-decoration:underline;">← Personal</span></div><h2>Ficha de personal</h2></div>
   </div>
 
   <div class="ficha">
     <div class="ficha-top">
       <div>
-        <div class="ficha-exp">${expFmt(e.expediente)} · DNI ${e.dni||'—'}</div>
+        <div class="ficha-exp">EXP. ${expFmt(e.expediente)} · DNI ${e.dni||'—'}</div>
         <div class="ficha-name">${e.nombre}</div>
-        <div class="ficha-meta">${e.puestoFuncional||'—'} <span style="color:var(--ink-faint);">(nominal: ${e.puestoNominal||'—'})</span> · ${e.departamento} · ${e.tipoContrato||'—'} · ${e.categoriaVacacional||'General'} · Ingreso ${fmtDate(e.fechaIngreso)}${e.estado!=='Baja'?' · '+antiguedadTxt(e.fechaIngreso)+' de antigüedad':''}</div>
+        <div class="ficha-meta">${e.estado||'Activo'}</div>
       </div>
-      <span class="stamp stamp-${e.estado.toLowerCase()}">${e.estado}</span>
+      <span class="stamp stamp-${(e.estado||'Activo').toLowerCase()}">${e.estado||'Activo'}</span>
+    </div>
+
+    <div class="ficha-grid">
+      <div class="ficha-stat"><div class="label">Nombre completo</div><div class="val" style="font-size:15px;font-family:var(--font-body);">${e.nombre||'—'}</div></div>
+      <div class="ficha-stat"><div class="label">DNI</div><div class="val" style="font-size:15px;">${e.dni||'—'}</div></div>
+      <div class="ficha-stat"><div class="label">Cargo</div><div class="val" style="font-size:15px;font-family:var(--font-body);">${e.puestoFuncional||e.puestoNominal||'—'}</div></div>
+      <div class="ficha-stat"><div class="label">Dependencia</div><div class="val" style="font-size:15px;font-family:var(--font-body);">${e.departamento||'—'}</div></div>
+      <div class="ficha-stat"><div class="label">Modalidad</div><div class="val" style="font-size:15px;font-family:var(--font-body);">${e.modalidad||e.tipoContrato||'—'}</div></div>
+      <div class="ficha-stat"><div class="label">Fecha de inicio</div><div class="val" style="font-size:15px;">${fmtDate(e.fechaIngreso)}</div></div>
+      <div class="ficha-stat"><div class="label">Fecha de finalización</div><div class="val" style="font-size:15px;">${fmtDate(e.fechaFinContrato)}</div></div>
+      <div class="ficha-stat"><div class="label">Salario</div><div class="val" style="font-size:15px;">${e.sueldo!==null && e.sueldo!==undefined ? 'L. '+Number(e.sueldo).toLocaleString('es-HN',{minimumFractionDigits:2,maximumFractionDigits:2}) : '—'}</div></div>
+      <div class="ficha-stat"><div class="label">Gerencia / región</div><div class="val" style="font-size:15px;font-family:var(--font-body);">${e.gerenciaRegion||e.gerenciaAdministrativa||'—'}</div></div>
     </div>
 
     ${e.estado==='Baja' ? `<div class="empty-note">Baja el ${fmtDate(e.fechaBaja)} · Motivo: ${e.motivoBaja||'—'}</div>` : ''}
 
-    ${e.tipoContrato==='Permanencia' ? `
-    <div class="section-title" style="font-size:12.5px; margin:16px 0 8px 0;">Datos de permanencia</div>
-    <div class="ficha-grid" style="margin-top:0;">
-      <div class="ficha-stat"><div class="label">Gerencia administrativa</div><div class="val" style="font-size:14px;">${e.gerenciaAdministrativa||'—'}</div></div>
-      <div class="ficha-stat"><div class="label">Número de puesto</div><div class="val" style="font-size:14px;">${e.numeroPuesto||'—'}</div></div>
-      <div class="ficha-stat"><div class="label">Grupo / Nivel</div><div class="val" style="font-size:14px;">${e.grupo||'—'} / ${e.nivel||'—'}</div></div>
-      <div class="ficha-stat"><div class="label">Sueldo</div><div class="val" style="font-size:14px;">${e.sueldo? 'L. '+Number(e.sueldo).toLocaleString('es-HN'):'—'}</div></div>
-    </div>` : ''}
-    ${e.tipoContrato==='Definido' ? `
-    <div class="section-title" style="font-size:12.5px; margin:16px 0 8px 0;">Datos de contrato</div>
-    <div class="ficha-grid" style="margin-top:0;">
-      <div class="ficha-stat"><div class="label">Número de contrato</div><div class="val" style="font-size:14px;">${e.numeroContrato||'—'}</div></div>
-      <div class="ficha-stat"><div class="label">Sueldo</div><div class="val" style="font-size:14px;">${e.sueldo? 'L. '+Number(e.sueldo).toLocaleString('es-HN'):'—'}</div></div>
-      <div class="ficha-stat"><div class="label">Fin de contrato</div><div class="val" style="font-size:14px;">${fmtDate(e.fechaFinContrato)}</div></div>
-    </div>` : ''}
-    ${(e.tipoContrato==='Interinato'||e.tipoContrato==='Por obra determinada') ? `
-    <div class="field-note" style="margin-top:14px;">Fin de contrato: ${fmtDate(e.fechaFinContrato)}</div>` : ''}
-
     <div class="ficha-actions">
       ${e.estado!=='Baja' ? `<button class="btn btn-sm" data-registrarpara="${e.id}">Registrar ausencia</button>
-      <button class="btn btn-sm" data-editarficha="${e.id}">Editar datos</button>
+      <button class="btn btn-sm" data-editarficha="${e.id}">Editar ficha</button>
       <button class="btn btn-sm" data-cambiarestado="${e.id}">Cambiar estado</button>
       <button class="btn btn-sm btn-danger" data-baja="${e.id}">Dar de baja</button>` :
-      `<button class="btn btn-sm" data-editarficha="${e.id}">Editar datos</button>`}
+      `<button class="btn btn-sm" data-editarficha="${e.id}">Editar ficha</button>`}
     </div>
   </div>
 
@@ -1119,870 +1183,69 @@ function pageFicha(empId){
   `;
 }
 
-/* ======================= PÁGINA: AUSENTISMO ======================= */
-function pageAusentismo(){
-  let list = state.absences.slice().sort((a,b)=>b.fechaInicio.localeCompare(a.fechaInicio));
-  if(state.filterAusEmp!=='Todos') list = list.filter(a=>a.employeeId===state.filterAusEmp);
-  if(state.filterAusTipo!=='Todos') list = list.filter(a=>a.tipo===state.filterAusTipo);
-
-  return `
-  <div class="topbar">
-    <div><div class="eyebrow">${state.absences.length} registros en total</div><h2>Registro de ausencias</h2></div>
-    <div class="topbar-actions"><button class="btn" id="btnImportarMes">↑ Importar ausentismo mensual</button><button class="btn btn-primary" id="btnNuevaAusencia">+ Registrar ausencia</button></div>
-  </div>
-
-  <div class="toolbar">
-    <select id="filterAusEmp">
-      <option value="Todos">Todo el personal</option>
-      ${state.employees.map(e=>`<option value="${e.id}" ${state.filterAusEmp===e.id?'selected':''}>${e.nombre}</option>`).join('')}
-    </select>
-    <select id="filterAusTipo">
-      <option>Todos</option>
-      ${ABSENCE_TYPES.map(t=>`<option ${state.filterAusTipo===t?'selected':''}>${t}</option>`).join('')}
-    </select>
-  </div>
-
-  <div class="card" style="padding:0;">
-    <div class="table-wrap">
-    <table>
-      <thead><tr><th>Empleado</th><th>Tipo</th><th>Desde</th><th>Hasta</th><th>Días / Horas</th><th></th></tr></thead>
-      <tbody>
-        ${list.length? list.map(a=>{
-          const emp = state.employees.find(e=>e.id===a.employeeId);
-          return `<tr>
-            <td>${emp?emp.nombre:'—'}</td>
-            <td>${a.tipo}${a.nota?` <span class="field-note" style="display:inline;">(${a.nota})</span>`:''}</td>
-            <td class="mono">${fmtDate(a.fechaInicio)}</td>
-            <td class="mono">${fmtDate(a.fechaFin)}</td>
-            <td class="num">${a.horas?a.horas+' h':a.dias+' d'}</td>
-            <td><button class="btn btn-ghost btn-sm" data-delausencia="${a.id}">Eliminar</button></td>
-          </tr>`;
-        }).join('') : `<tr><td colspan="6"><div class="empty-note">No hay ausencias que coincidan con el filtro.</div></td></tr>`}
-      </tbody>
-    </table>
-    </div>
-  </div>
-  `;
-}
-
-/* ======================= PÁGINA: INDICADORES ======================= */
-function pageIndicadores(){
-  const now = new Date();
-  const mesActual = todayISO().slice(0,7);
-  const ausMes = state.absences.filter(a=>AUSENTISMO_TYPES.includes(a.tipo) && diasDelAusentismoEnMes(a,mesActual)>0);
-  const diasAusMes = sumDiasMes(ausMes,mesActual);
-  const baseEmpleados = Math.max(1, activeEmployees().length);
-  const tasaMensual = ((diasAusMes/(baseEmpleados*22))*100).toFixed(1);
-  const promedioPorEmpleado = (diasAusMes/baseEmpleados).toFixed(1);
-
-  const noJustificado = sumDiasMes(state.absences.filter(a=>a.tipo==='Permiso NO justificado' && diasDelAusentismoEnMes(a,mesActual)>0),mesActual);
-
-  const porDepto = {};
-  activeEmployees().forEach(e=>{ porDepto[e.departamento] = porDepto[e.departamento]||{dias:0,empleados:0}; porDepto[e.departamento].empleados++; });
-  state.absences.filter(a=>AUSENTISMO_TYPES.includes(a.tipo) && diasDelAusentismoEnMes(a,mesActual)>0).forEach(a=>{
-    const emp = state.employees.find(e=>e.id===a.employeeId);
-    if(emp && porDepto[emp.departamento]) porDepto[emp.departamento].dias += diasDelAusentismoEnMes(a,mesActual);
-  });
-  const deptoRows = Object.entries(porDepto).sort((a,b)=>b[1].dias-a[1].dias);
-
-  const buckets = personasEnCadaBucket();
-  const plantilla = state.plantillaTotal || 337;
-  const pct = n => ((n/plantilla)*100).toFixed(1);
-  const areaStats = justificadoPorArea();
-  const maxAreaTotal = Math.max(1,...areaStats.map(a=>a.total));
-
-  /* ---- Datos PERC (mes en curso), replicando el control de ausentismo en Excel ---- */
-  const PERC_PERMISOS = ['Permiso por día','Permiso NO justificado','Duelo','Permiso por horas','Tiempo Compensatorio'];
-  const PERC_VACACIONES = VACATION_TYPES;
-  const PERC_INCAPACIDADES = ['Incapacidad médica','Maternidad'];
-  const percPermisos = personasConAusenciaMes(PERC_PERMISOS, mesActual);
-  const percVacaciones = personasConAusenciaMes(PERC_VACACIONES, mesActual);
-  const percIncapacidades = personasConAusenciaMes(PERC_INCAPACIDADES, mesActual);
-  const percPct = n => plantilla ? ((n/plantilla)*100).toFixed(1) : '0.0';
-  const absMesTodas = state.absences.filter(a=>diasDelAusentismoEnMes(a,mesActual)>0);
-  const totalDiasFaltadosMes = sumDiasMes(absMesTodas,mesActual);
-  const totalHorasFaltadasMes = absMesTodas.reduce((s,a)=> s + diasDelAusentismoEnMes(a,mesActual)*8 + (a.tipo==='Permiso por horas' ? (a.horas||0) : 0), 0);
-
-  return `
-  <div class="topbar">
-    <div><div class="eyebrow">Mes en curso y personalizados</div><h2>Indicadores</h2></div>
-    <div class="topbar-actions">
-      <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--ink-soft);">
-        Plantilla autorizada
-        <input type="number" min="1" id="inputPlantilla" value="${plantilla}" style="width:80px; padding:6px 9px; border:1px solid var(--line); border-radius:var(--radius);">
-      </label>
-    </div>
-  </div>
-
-  <div class="grid grid-4" style="margin-bottom:8px;">
-    <div class="card kpi red"><div class="label">Tasa de ausentismo</div><div class="value">${tasaMensual}%</div><div class="sub">mes en curso</div></div>
-    <div class="card kpi"><div class="label">Promedio por colaborador</div><div class="value">${promedioPorEmpleado}</div><div class="sub">días este mes</div></div>
-    <div class="card kpi amber"><div class="label">Permisos no justificados</div><div class="value">${noJustificado}</div><div class="sub">días este mes</div></div>
-    <div class="card kpi accent"><div class="label">Personal evaluado</div><div class="value">${baseEmpleados}</div><div class="sub">colaboradores activos</div></div>
-  </div>
-
-  <div class="section-title">Datos PERC — mes en curso (sobre plantilla de ${plantilla})</div>
-  <div class="grid grid-4" style="margin-bottom:8px;">
-    <div class="card kpi"><div class="label">Total días faltados</div><div class="value">${totalDiasFaltadosMes}</div><div class="sub">todas las categorías, este mes</div></div>
-    <div class="card kpi"><div class="label">Total horas faltadas</div><div class="value">${totalHorasFaltadasMes}</div><div class="sub">equivalente en horas, este mes</div></div>
-    <div class="card kpi amber"><div class="label">PERC permisos</div><div class="value">${percPct(percPermisos)}%</div><div class="sub">${percPermisos} persona(s) de ${plantilla}</div></div>
-    <div class="card kpi accent"><div class="label">PERC vacaciones</div><div class="value">${percPct(percVacaciones)}%</div><div class="sub">${percVacaciones} persona(s) de ${plantilla}</div></div>
-  </div>
-  <div class="grid grid-4" style="margin-bottom:8px;">
-    <div class="card kpi red"><div class="label">PERC incapacidades</div><div class="value">${percPct(percIncapacidades)}%</div><div class="sub">${percIncapacidades} persona(s) de ${plantilla}</div></div>
-    <div class="card kpi"><div class="label">PERC total</div><div class="value">${percPct(percPermisos+percVacaciones+percIncapacidades)}%</div><div class="sub">suma de las 3 categorías</div></div>
-  </div>
-  <div class="field-note" style="margin-bottom:20px;">PERC = porcentaje de la plantilla con al menos una ausencia de esa categoría durante el mes (por persona, no por día). "Permisos" agrupa: permiso por día, permiso no justificado, permiso por horas, duelo y tiempo compensatorio. "Incapacidades" agrupa: incapacidad médica y maternidad.</div>
-
-  <div class="section-title">Personal fuera de su puesto hoy — sobre plantilla de ${plantilla}</div>
-  <div class="grid grid-4" style="margin-bottom:8px;">
-    <div class="card kpi amber"><div class="label">En permisos</div><div class="value">${buckets.permisos}</div><div class="sub">${pct(buckets.permisos)}% de la plantilla</div></div>
-    <div class="card kpi accent"><div class="label">En vacaciones</div><div class="value">${buckets.vacaciones}</div><div class="sub">${pct(buckets.vacaciones)}% de la plantilla</div></div>
-    <div class="card kpi red"><div class="label">En incapacidad</div><div class="value">${buckets.incapacidades}</div><div class="sub">${pct(buckets.incapacidades)}% de la plantilla</div></div>
-    <div class="card kpi"><div class="label">Total fuera hoy</div><div class="value">${buckets.permisos+buckets.vacaciones+buckets.incapacidades}</div><div class="sub">${pct(buckets.permisos+buckets.vacaciones+buckets.incapacidades)}% de la plantilla</div></div>
-  </div>
-  <div class="field-note" style="margin-bottom:20px;">"Permisos" agrupa: permiso por día, permiso no justificado, permiso por horas, duelo y maternidad. El conteo es de personas con una ausencia activa en la fecha de hoy.</div>
-
-  <div class="section-title">Ausencias justificadas vs. no justificadas por área laboral</div>
-  <div class="card">
-    ${areaStats.length? `
-    <div class="table-wrap">
-    <table>
-      <thead><tr><th>Área laboral</th><th>Personas justificadas</th><th>Personas NO justificadas</th><th>% no justificado</th><th style="min-width:160px;">Proporción</th></tr></thead>
-      <tbody>
-        ${areaStats.map(a=>`
-        <tr>
-          <td>${a.area}</td>
-          <td class="num">${a.justificado}</td>
-          <td class="num">${a.noJustificado}</td>
-          <td class="num">${a.total? ((a.noJustificado/a.total)*100).toFixed(0):0}%</td>
-          <td>
-            <div class="bar-track" style="display:flex;">
-              <div class="bar-fill" style="width:${(a.justificado/maxAreaTotal*100).toFixed(0)}%; background:var(--accent); border-radius:2px 0 0 2px;"></div><div class="bar-fill" style="width:${(a.noJustificado/maxAreaTotal*100).toFixed(0)}%; background:var(--red); border-radius:0 2px 2px 0;"></div>
-            </div>
-          </td>
-        </tr>`).join('')}
-      </tbody>
-    </table>
-    </div>
-    <div class="field-note" style="margin-top:10px;"><span style="color:var(--accent-dark);">■</span> Personas con ausencia justificada &nbsp; <span style="color:var(--red);">■</span> Personas con ausencia NO justificada &nbsp;·&nbsp; una persona puede contar en ambas columnas si ha tenido ausencias de los dos tipos.</div>
-    ` : '<div class="empty-note">Registra ausencias con área laboral asignada para ver esta comparación.</div>'}
-  </div>
-
-  <div class="section-title">Ausentismo por departamento — mes en curso</div>
-  <div class="card">
-    ${deptoRows.length? deptoRows.map(([depto,d])=>{
-      const maxD = Math.max(1,...deptoRows.map(r=>r[1].dias));
-      return `<div class="bar-row">
-        <div class="bar-label">${depto} (${d.empleados})</div>
-        <div class="bar-track"><div class="bar-fill" style="width:${(d.dias/maxD*100).toFixed(0)}%"></div></div>
-        <div class="bar-val">${d.dias}</div>
-      </div>`;
-    }).join('') : '<div class="empty-note">Registra departamentos y ausencias para ver esta comparación.</div>'}
-  </div>
-
-  <div class="section-title">Mis indicadores personalizados</div>
-  <div style="margin-bottom:12px;"><button class="btn" id="btnNuevoIndicador">+ Agregar indicador</button></div>
-  <div class="grid grid-2">
-  ${state.indicators.length ? state.indicators.map(ind=>`
-    <div class="indicator-card">
-      <div class="txt"><div class="name">${ind.nombre}</div>${ind.nota?`<div class="note">${ind.nota}</div>`:''}</div>
-      <div style="display:flex; align-items:center; gap:10px;">
-        <div class="value">${ind.valor}${ind.unidad?(' '+ind.unidad):''}</div>
-        <button class="btn btn-ghost btn-sm" data-delindicador="${ind.id}">✕</button>
-      </div>
-    </div>
-  `).join('') : '<div class="empty-note">Aún no has agregado indicadores propios. Usa el botón de arriba para llevar el control de lo que te importa a ti.</div>'}
-  </div>
-  `;
-}
-
-
-/* ======================= IMPORTACIÓN MENSUAL ======================= */
-function normalizarTexto(s){
-  return String(s??'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim();
-}
-function normalizarTipoAusentismo(v){
-  const x=normalizarTexto(v).replace(/\s*[-_/]\s*/g,' ');
-  const map={
-    'va':'Vacaciones anuales','vacaciones':'Vacaciones anuales','vacaciones anual':'Vacaciones anuales','vacaciones anuales':'Vacaciones anuales',
-    'vp':'Vacaciones profilácticas','vacaciones profilactica':'Vacaciones profilácticas','vacaciones profilacticas':'Vacaciones profilácticas',
-    'incapacidad':'Incapacidad médica','incapacidad medica':'Incapacidad médica','incapacidad médica':'Incapacidad médica',
-    'maternidad':'Maternidad','permiso por dia':'Permiso por día','permiso día':'Permiso por día','permiso dia':'Permiso por día',
-    'permiso no justificado':'Permiso NO justificado','permiso no justificada':'Permiso NO justificado',
-    'permiso por horas':'Permiso por horas','permiso horas':'Permiso por horas','horas':'Permiso por horas',
-    'duelo':'Duelo','tiempo compensatorio':'Tiempo Compensatorio',
-    'p':'Permiso por día','x':'Permiso NO justificado','d':'Duelo',
-    'h':'Permiso por horas','i':'Incapacidad médica','m':'Maternidad'
-  };
-  return map[x] || String(v??'').trim();
-}
-function excelDateToISO(v){
-  if(v===null || v===undefined || v==='') return '';
-  if(v instanceof Date && !isNaN(v)) return `${v.getFullYear()}-${String(v.getMonth()+1).padStart(2,'0')}-${String(v.getDate()).padStart(2,'0')}`;
-  if(typeof v==='number' && window.XLSX && XLSX.SSF){
-    const d=XLSX.SSF.parse_date_code(v);
-    if(d) return `${d.y}-${String(d.m).padStart(2,'0')}-${String(d.d).padStart(2,'0')}`;
-  }
-  const str=String(v).trim();
-  let m=str.match(/^(\d{1,2})[\\/.-](\d{1,2})[\\/.-](\d{4})$/);
-  if(m) return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
-  m=str.match(/^(\d{4})[\\/.-](\d{1,2})[\\/.-](\d{1,2})$/);
-  if(m) return `${m[1]}-${m[2].padStart(2,'0')}-${m[3].padStart(2,'0')}`;
-  const d=new Date(str);
-  if(!isNaN(d)) return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-  return '';
-}
-
-// Normaliza encabezados para tolerar diferencias como "NOMBRE DEL EMPLEADO",
-// "TIPO DE AUSENTISMO", "FECHA INICIO", acentos, guiones, saltos de línea, etc.
-function normalizarEncabezado(s){
-  return normalizarTexto(s)
-    .replace(/[\n\r\t]+/g,' ')
-    .replace(/[^a-z0-9 ]+/g,' ')
-    .replace(/\s+/g,' ')
-    .trim();
-}
-function encabezadoCoincide(header, aliases){
-  const h=normalizarEncabezado(header);
-  if(!h) return false;
-  for(const a of aliases){
-    const x=normalizarEncabezado(a);
-    if(h===x || h.includes(x) || x.includes(h)) return true;
-  }
-  return false;
-}
-function detectarColumnas(headers){
-  const defs={
-    nombre:['nombre completo','nombre del empleado','nombre empleado','empleado','colaborador','trabajador','personal','nombre'],
-    dni:['dni','identidad','documento nacional de identidad','numero de identidad','número de identidad','documento'],
-    tipo:['tipo de ausentismo','tipo ausentismo','ausentismo','tipo de ausencia','tipo ausencia','ausencia','motivo','concepto','codigo ausentismo','código ausentismo','codigo','código','tipo'],
-    fi:['fecha inicio','fecha de inicio','fecha inicial','desde','inicio','fecha desde','del'],
-    ff:['fecha fin','fecha de fin','fecha final','hasta','fin','fecha hasta','al'],
-    fecha:['fecha','dia','día','fecha ausencia','fecha permiso'],
-    horas:['horas permiso','horas de permiso','horas','hrs','hrs permiso'],
-    dep:['departamento','area','área','unidad','servicio']
-  };
-  const out={};
-  for(const [campo,aliases] of Object.entries(defs)){
-    out[campo]=headers.findIndex(h=>encabezadoCoincide(h,aliases));
-  }
-  return out;
-}
-function leerFilasRobusto(sheet){
-  const matriz=XLSX.utils.sheet_to_json(sheet,{header:1,defval:'',raw:true,blankrows:false});
-  if(!matriz.length) return {rows:[],headers:[],columnas:{},headerRow:-1};
-  let mejor={score:-1,index:0,columnas:{}};
-  const limite=Math.min(matriz.length,30);
-  for(let i=0;i<limite;i++){
-    const headers=(matriz[i]||[]).map(x=>String(x??''));
-    const columnas=detectarColumnas(headers);
-    const score=['nombre','dni','tipo','fi','ff','fecha','horas','dep'].reduce((n,k)=>n+(columnas[k]>=0?1:0),0);
-    if(score>mejor.score) mejor={score,index:i,columnas};
-  }
-  const headers=(matriz[mejor.index]||[]).map(x=>String(x??''));
-  const rows=matriz.slice(mejor.index+1).map(arr=>{
-    const obj={}; headers.forEach((h,i)=>{ if(h.trim()) obj[h]=arr[i]??''; }); return obj;
-  }).filter(r=>Object.values(r).some(v=>String(v??'').trim()!==''));
-  return {rows,headers,columnas:mejor.columnas,headerRow:mejor.index,score:mejor.score};
-}
-function valorColumna(row, headers, index){
-  return index>=0 && headers[index]!==undefined ? row[headers[index]] : '';
-}
-function buscarCol(row,nombres){
-  const keys=Object.keys(row);
-  for(const n of nombres){
-    const key=keys.find(k=>normalizarEncabezado(k)===normalizarEncabezado(n));
-    if(key!==undefined) return row[key];
-  }
-  for(const n of nombres){
-    const key=keys.find(k=>encabezadoCoincide(k,[n]));
-    if(key!==undefined) return row[key];
-  }
-  return '';
-}
-
-function detectarFormatoCalendarioHospital(sheet){
-  const matriz=XLSX.utils.sheet_to_json(sheet,{header:1,defval:'',raw:true,blankrows:false});
-  if(!matriz.length) return null;
-
-  // El formato del Hospital usa:
-  // fila con fechas -> fila de encabezados -> una fila por empleado.
-  let headerRow=-1, nombreCol=-1;
-  for(let i=0;i<Math.min(matriz.length,40);i++){
-    const fila=matriz[i]||[];
-    for(let c=0;c<fila.length;c++){
-      const h=normalizarEncabezado(fila[c]);
-      if(h==='nombre completo del empleado' || h.includes('nombre completo del empleado')){
-        headerRow=i; nombreCol=c; break;
-      }
-    }
-    if(headerRow>=0) break;
-  }
-  if(headerRow<1) return null;
-
-  // Busca hacia arriba la fila que contiene las fechas diarias.
-  let dateRow=-1, dateCols=[];
-  for(let i=headerRow-1;i>=Math.max(0,headerRow-4);i--){
-    const cols=[];
-    (matriz[i]||[]).forEach((v,c)=>{
-      if(excelDateToISO(v)) cols.push({col:c,iso:excelDateToISO(v)});
-    });
-    if(cols.length>=5){ dateRow=i; dateCols=cols; break; }
-  }
-  if(dateRow<0) return null;
-
-  const depCol=(matriz[headerRow]||[]).findIndex(v=>{
-    const h=normalizarEncabezado(v);
-    return h==='sala depto servicio' || h.includes('sala depto') || h.includes('departamento');
-  });
-
-  const codigoMap={
-    'VA':'Vacaciones anuales',
-    'VP':'Vacaciones profilácticas',
-    'P':'Permiso por día',
-    'X':'Permiso NO justificado',
-    'D':'Duelo',
-    'H':'Permiso por horas',
-    'I':'Incapacidad médica',
-    'M':'Maternidad'
-  };
-
-  const empleados=[];
-  for(let r=headerRow+1;r<matriz.length;r++){
-    const fila=matriz[r]||[];
-    const nombre=String(fila[nombreCol]??'').trim();
-    if(!nombre) continue;
-
-    // El archivo tiene una sección de totales después del personal.
-    const nombreNorm=normalizarTexto(nombre);
-    if(nombreNorm.includes('total inasistencias') || nombreNorm==='totales') break;
-
-    const departamento=depCol>=0 ? String(fila[depCol]??'').trim() : '';
-    const marcas=[];
-    for(const dc of dateCols){
-      const iso=dc.iso;
-      const valor=String(fila[dc.col]??'').trim().toUpperCase();
-      const tipo=codigoMap[valor];
-      if(tipo) marcas.push({fecha:iso,tipo});
-    }
-    empleados.push({nombre,departamento,marcas});
-  }
-
-  return {empleados,dateRow,headerRow,dateCols,score:3};
-}
-
-function sumarDiasCalendario(iso, cantidad){
-  const out=[];
-  const d=new Date(iso+'T00:00:00');
-  for(let i=0;i<cantidad;i++){
-    out.push(`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`);
-    d.setDate(d.getDate()+1);
-  }
-  return out;
-}
-
-function diasAusenciaPorTipo(tipo, inicio, fin){
-  if(!inicio || !fin) return 0;
-  if(tipo==='Permiso por horas') return 0;
-  return VACATION_TYPES.includes(tipo) ? businessDaysBetween(inicio,fin) : daysBetween(inicio,fin);
-}
-function intervalosConectados(inicio1, fin1, inicio2, fin2){
-  // Se consideran parte del mismo ausentismo si se solapan o si uno empieza
-  // exactamente al día siguiente del otro. Esto permite reconstruir un permiso
-  // que cruza de un mes a otro cuando cada mes se importa por separado.
-  const a=new Date(inicio1+'T00:00:00');
-  const b=new Date(fin1+'T00:00:00');
-  const c=new Date(inicio2+'T00:00:00');
-  const d=new Date(fin2+'T00:00:00');
-  const dia=86400000;
-  return c.getTime()<=b.getTime()+dia && a.getTime()<=d.getTime()+dia;
-}
-function integrarTramoAusencia(employeeId, tipo, fechaInicio, fechaFin, horas, nota){
-  // Los permisos por horas se mantienen como registros independientes porque
-  // su duración depende de las horas y no de un tramo de días consecutivos.
-  if(tipo==='Permiso por horas'){
-    const existe=state.absences.find(a=>a.employeeId===employeeId && a.tipo===tipo &&
-      a.fechaInicio===fechaInicio && a.fechaFin===fechaFin && Number(a.horas||0)===Number(horas||0));
-    if(existe) return {created:false, merged:false, duplicate:true};
-    state.absences.push({id:uid(),employeeId,tipo,fechaInicio,fechaFin,dias:0,horas:horas||null,nota,createdAt:todayISO()});
-    return {created:true,merged:false,duplicate:false};
-  }
-
-  // Reunimos cualquier registro existente del mismo empleado/tipo que se
-  // solape o sea inmediatamente contiguo. Esto es lo que permite que:
-  // 03/09-30/09 + 01/10-31/10 + 01/11-10/11 = 03/09-10/11.
-  let inicio=fechaInicio, fin=fechaFin;
-  let candidatos=[];
-  let cambio=true;
-  while(cambio){
-    cambio=false;
-    const encontrados=state.absences.filter(a=>
-      a.employeeId===employeeId && a.tipo===tipo &&
-      intervalosConectados(inicio,fin,a.fechaInicio,a.fechaFin)
-    );
-    for(const a of encontrados){
-      if(!candidatos.some(x=>x.id===a.id)){
-        candidatos.push(a);
-        const nuevoInicio=inicio<a.fechaInicio?inicio:a.fechaInicio;
-        const nuevoFin=fin>a.fechaFin?fin:a.fechaFin;
-        if(nuevoInicio!==inicio || nuevoFin!==fin){inicio=nuevoInicio;fin=nuevoFin;cambio=true;}
-      }
-    }
-  }
-
-  if(candidatos.length){
-    // Conservamos el primer ID para no romper referencias existentes.
-    const principal=candidatos[0];
-    principal.fechaInicio=inicio;
-    principal.fechaFin=fin;
-    principal.dias=diasAusenciaPorTipo(tipo,inicio,fin);
-    principal.horas=null;
-    if(nota && (!principal.nota || principal.nota.indexOf('Importado desde')===-1)) principal.nota=nota;
-    state.absences=state.absences.filter(a=>!candidatos.slice(1).some(x=>x.id===a.id));
-    return {created:false,merged:true,duplicate:false};
-  }
-
-  state.absences.push({id:uid(),employeeId,tipo,fechaInicio,fechaFin,
-    dias:diasAusenciaPorTipo(tipo,fechaInicio,fechaFin),horas:null,nota,createdAt:todayISO()});
-  return {created:true,merged:false,duplicate:false};
-}
-function normalizarAusenciasContinuas(){
-  // Limpia registros antiguos que hayan quedado como días individuales por
-  // importaciones anteriores y los vuelve a convertir en tramos reales.
-  let hubo=true;
-  while(hubo){
-    hubo=false;
-    const lista=state.absences.slice();
-    for(const base of lista){
-      if(base.tipo==='Permiso por horas') continue;
-      const relacionados=state.absences.filter(a=>a.id!==base.id && a.employeeId===base.employeeId &&
-        a.tipo===base.tipo && intervalosConectados(base.fechaInicio,base.fechaFin,a.fechaInicio,a.fechaFin));
-      if(!relacionados.length) continue;
-      let inicio=base.fechaInicio, fin=base.fechaFin;
-      relacionados.forEach(a=>{if(a.fechaInicio<inicio)inicio=a.fechaInicio;if(a.fechaFin>fin)fin=a.fechaFin;});
-      base.fechaInicio=inicio; base.fechaFin=fin; base.dias=diasAusenciaPorTipo(base.tipo,inicio,fin); base.horas=null;
-      const ids=new Set(relacionados.map(a=>a.id));
-      state.absences=state.absences.filter(a=>!ids.has(a.id));
-      hubo=true;
-      break;
-    }
-  }
-}
-
-function generarTramosMarcas(marcas, empId, existentes){
-  // Las marcas del calendario que son consecutivas y del mismo tipo forman
-  // un único ausentismo. El tramo puede continuar en otro mes; esa continuidad
-  // se resuelve al integrar el tramo con los registros ya importados.
-  const nuevas=[];
-  const orden=marcas.slice().sort((a,b)=>a.fecha.localeCompare(b.fecha));
-  let tramo=null;
-  const cerrar=()=>{if(tramo){nuevas.push({...tramo});tramo=null;}};
-  for(const marca of orden){
-    if(!tramo){tramo={tipo:marca.tipo,fechaInicio:marca.fecha,fechaFin:marca.fecha};continue;}
-    const siguiente=sumarDiasCalendario(tramo.fechaFin,1)[0];
-    if(tramo.tipo===marca.tipo && siguiente===marca.fecha){
-      tramo.fechaFin=marca.fecha;
-    }else{
-      cerrar();
-      tramo={tipo:marca.tipo,fechaInicio:marca.fecha,fechaFin:marca.fecha};
-    }
-  }
-  cerrar();
-  return nuevas;
-}
-
-function modalImportarMes(){
-  openModal(`
-    <h3>Importar ausentismo mensual</h3>
-    <div class="import-note">
-      <strong>Formato del Hospital Dr. Salvador Paredes detectado.</strong>
-      Puedes cargar enero, febrero, marzo... y cualquier mes posterior. Las importaciones son acumulativas y no reemplazan los meses anteriores.
-      <br><br>
-      El archivo mensual puede tener el calendario con los días en columnas y códigos:
-      <strong>VA</strong> = Vacaciones Anuales,
-      <strong>VP</strong> = Vacaciones Profilácticas,
-      <strong>P</strong> = Permiso Personal,
-      <strong>X</strong> = Permiso NO Justificado,
-      <strong>D</strong> = Duelo,
-      <strong>I</strong> = Incapacidad Médica,
-      <strong>M</strong> = Maternidad y
-      <strong>H</strong> = Permiso por Hora.
-      El sistema leerá directamente las marcas de cada empleado y <strong>consolidará automáticamente los tramos que continúen de un mes al siguiente</strong>. Por ejemplo: 03/09–30/09 + 01/10–31/10 + 01/11–10/11 se guardará como un solo ausentismo del 03/09 al 10/11.
-    </div>
-    <form id="formImportarMes">
-      <div class="field"><label>Archivo del mes</label><input required type="file" id="archivoAusentismo" accept=".xlsx,.xls,.csv"></div>
-      <div class="field"><label>Mes de referencia</label><input required type="month" name="mes" value="${todayISO().slice(0,7)}"></div>
-      <div class="field-note">Se importarán únicamente las fechas que correspondan al mes seleccionado. El 1 de octubre que aparece al final del calendario de septiembre, por ejemplo, no se mezclará con septiembre.</div>
-      <div class="modal-actions">
-        <button type="button" class="btn" onclick="closeModal()">Cancelar</button>
-        <button type="submit" class="btn btn-primary">Importar y actualizar dashboard</button>
-      </div>
-    </form>
-  `);
-
-  document.getElementById('formImportarMes').addEventListener('submit', async ev=>{
-    ev.preventDefault();
-    const file=document.getElementById('archivoAusentismo').files[0];
-    const mes=document.querySelector('#formImportarMes [name="mes"]').value;
-    if(!file){alert('Selecciona un archivo.');return;}
-    if(!mes){alert('Selecciona el mes de referencia.');return;}
-
-    try{
-      const data=await file.arrayBuffer();
-      const wb=XLSX.read(data,{type:'array',cellDates:true});
-
-      // 1) Primero intentamos el formato real del Hospital.
-      let hospital=null;
-      for(const name of wb.SheetNames){
-        const p=detectarFormatoCalendarioHospital(wb.Sheets[name]);
-        if(p && p.empleados.length){
-          if(!hospital || p.empleados.length>hospital.empleados.length) hospital=p;
-        }
-      }
-
-      if(hospital){
-        const norm=s=>normalizarTexto(s);
-        const byDni=new Map(state.employees.filter(e=>e.dni).map(e=>[norm(e.dni),e.id]));
-        const byName=new Map(state.employees.map(e=>[norm(e.nombre),e.id]));
-
-        let empleadosNuevos=0, empleadosExistentes=0, ausCreadas=0, duplicadas=0, marcasReconocidas=0;
-
-        // Crear empleados que aparezcan en el archivo y todavía no estén en Personal.
-        for(const item of hospital.empleados){
-          const nombre=item.nombre.trim();
-          const existente=byName.get(norm(nombre));
-          if(existente){
-            empleadosExistentes++;
-            // Actualizamos únicamente el departamento cuando el Excel lo trae.
-            const emp=state.employees.find(e=>e.id===existente);
-            if(emp && item.departamento && (!emp.departamento || emp.departamento==='Por definir')){
-              emp.departamento=item.departamento;
-            }
-            continue;
-          }
-
-          state.expCounter+=1;
-          const nuevo={
-            id:uid(),
-            expediente:state.expCounter,
-            dni:'',
-            nombre,
-            puestoFuncional:'Por definir',
-            puestoNominal:'Por definir',
-            departamento:item.departamento||'Por definir',
-            fechaIngreso:null,
-            tipoContrato:'Permanencia',
-            categoriaVacacional:'General',
-            fechaFinContrato:null,
-            gerenciaAdministrativa:null,
-            numeroPuesto:null,
-            grupo:null,
-            nivel:null,
-            sueldo:null,
-            numeroContrato:null,
-            estado:'Activo',
-            fechaBaja:null,
-            motivoBaja:null,
-            diasProfilacticos:0,
-            ajusteVacacional:0
-          };
-          state.employees.push(nuevo);
-          byName.set(norm(nombre),nuevo.id);
-          empleadosNuevos++;
-        }
-
-        await saveKey('employees',state.employees);
-        await saveKey('expCounter',state.expCounter);
-
-        // Convertir las marcas del calendario en tramos de ausentismo.
-        for(const item of hospital.empleados){
-          const empId=byName.get(norm(item.nombre.trim()));
-          if(!empId) continue;
-
-          const marcasMes=item.marcas.filter(m=>m.fecha.slice(0,7)===mes);
-          marcasReconocidas+=marcasMes.length;
-
-          const tramos=generarTramosMarcas(marcasMes,empId,state.absences);
-          for(const t of tramos){
-            const resultado=integrarTramoAusencia(
-              empId,t.tipo,t.fechaInicio,t.fechaFin,null,
-              `Importado desde ${file.name} (${mes})`
-            );
-            if(resultado.created) ausCreadas++;
-            if(resultado.duplicate) duplicadas++;
-          }
-        }
-
-        // Si existían importaciones antiguas que habían quedado día por día,
-        // las consolidamos ahora en sus tramos reales.
-        normalizarAusenciasContinuas();
-        await saveKey('absences',state.absences);
-        closeModal();
-        renderAll();
-
-        alert(
-          `Importación completa.\n\n`+
-          `Formato: calendario mensual del Hospital\n`+
-          `Mes importado: ${mes}\n`+
-          `Empleados leídos: ${hospital.empleados.length}\n`+
-          `Empleados nuevos: ${empleadosNuevos}\n`+
-          `Empleados ya existentes: ${empleadosExistentes}\n`+
-          `Marcas de ausentismo reconocidas: ${marcasReconocidas}\n`+
-          `Ausencias nuevas: ${ausCreadas}\n`+
-          `Registros duplicados omitidos: ${duplicadas}`
-        );
-        return;
-      }
-
-      // 2) Si no es el formato del Hospital, conservamos el importador tabular anterior.
-      let parsed=null;
-      for(const name of wb.SheetNames){
-        const p=leerFilasRobusto(wb.Sheets[name]);
-        if(p.rows.length && (!parsed || p.score>parsed.score || p.rows.length>parsed.rows.length)) parsed=p;
-      }
-      if(!parsed || !parsed.rows.length){alert('No encontré filas con datos en el archivo.');return;}
-
-      const rows=parsed.rows, headers=parsed.headers, c=parsed.columnas;
-      if(c.nombre<0 && c.dni<0){
-        alert('No pude identificar la columna de empleado.');return;
-      }
-      if(c.tipo<0){
-        alert('No pude identificar la columna de tipo de ausentismo. En el formato del Hospital debe utilizarse el calendario con códigos VA, VP, P, X, D, I, M o H.');return;
-      }
-
-      const norm=s=>normalizarTexto(s);
-      const byDni=new Map(state.employees.filter(e=>e.dni).map(e=>[norm(e.dni),e.id]));
-      const byName=new Map(state.employees.map(e=>[norm(e.nombre),e.id]));
-      let empleadosCreados=0, ausCreadas=0, duplicadas=0, omitidas=0;
-
-      for(const row of rows){
-        const nombre=String(valorColumna(row,headers,c.nombre)).trim();
-        const dni=String(valorColumna(row,headers,c.dni)).trim();
-        const dep=String(valorColumna(row,headers,c.dep)).trim();
-        if(!nombre && !dni) continue;
-        const existente=(dni && byDni.get(norm(dni))) || (nombre && byName.get(norm(nombre)));
-        if(existente) continue;
-        state.expCounter+=1;
-        const nuevo={id:uid(),expediente:state.expCounter,dni:dni||'',nombre:nombre||'Sin nombre',
-          puestoFuncional:'Por definir',puestoNominal:'Por definir',departamento:dep||'Por definir',fechaIngreso:null,tipoContrato:'Permanencia',categoriaVacacional:'General',
-          fechaFinContrato:null,gerenciaAdministrativa:null,numeroPuesto:null,grupo:null,nivel:null,sueldo:null,numeroContrato:null,estado:'Activo',fechaBaja:null,motivoBaja:null,diasProfilacticos:0,ajusteVacacional:0};
-        state.employees.push(nuevo);
-        if(dni) byDni.set(norm(dni),nuevo.id);
-        if(nombre) byName.set(norm(nombre),nuevo.id);
-        empleadosCreados++;
-      }
-      await saveKey('employees',state.employees);
-      await saveKey('expCounter',state.expCounter);
-
-      const existing=new Set(state.absences.map(a=>`${a.employeeId}|${a.tipo}|${a.fechaInicio}|${a.fechaFin}|${a.horas||''}`));
-      for(const row of rows){
-        const nombre=String(valorColumna(row,headers,c.nombre)).trim();
-        const dni=String(valorColumna(row,headers,c.dni)).trim();
-        const empId=(dni && byDni.get(norm(dni))) || (nombre && byName.get(norm(nombre)));
-        if(!empId){omitidas++;continue;}
-
-        const tipo=normalizarTipoAusentismo(valorColumna(row,headers,c.tipo));
-        if(!ABSENCE_TYPES.includes(tipo)){omitidas++;continue;}
-
-        let fi=excelDateToISO(valorColumna(row,headers,c.fi));
-        let ff=excelDateToISO(valorColumna(row,headers,c.ff));
-        const fechaUnica=excelDateToISO(valorColumna(row,headers,c.fecha));
-        if(!fi && fechaUnica) fi=fechaUnica;
-        if(!ff && fechaUnica) ff=fechaUnica;
-        let horas=Number(String(valorColumna(row,headers,c.horas)).replace(',','.'))||null;
-        if(!fi){omitidas++;continue;}
-        if(!ff) ff=fi;
-        if(ff<fi){const tmp=fi;fi=ff;ff=tmp;}
-        if(tipo==='Permiso por horas' && horas>6) horas=null;
-        const finalTipo=(tipo==='Permiso por horas' && !horas) ? 'Permiso por día' : tipo;
-        const dias=(finalTipo==='Permiso por horas' && horas) ? 0 : (VACATION_TYPES.includes(finalTipo)?businessDaysBetween(fi,ff):daysBetween(fi,ff));
-        const key=`${empId}|${finalTipo}|${fi}|${ff}|${horas||''}`;
-        if(existing.has(key)){duplicadas++;continue;}
-        state.absences.push({id:uid(),employeeId:empId,tipo:finalTipo,fechaInicio:fi,fechaFin:ff,dias,horas,nota:`Importado desde ${file.name}`,createdAt:todayISO()});
-        existing.add(key);ausCreadas++;
-      }
-      await saveKey('absences',state.absences);
-      closeModal(); renderAll();
-      alert(`Importación completa.\n\nHoja detectada: ${parsed.headerRow+1}\nEmpleados nuevos: ${empleadosCreados}\nAusencias nuevas: ${ausCreadas}\nRegistros duplicados omitidos: ${duplicadas}\nFilas omitidas/no reconocidas: ${omitidas}`);
-    }catch(err){
-      console.error(err);
-      alert('No se pudo leer el archivo. Verifica que sea un Excel/CSV válido.');
-    }
-  });
-}
-/* ======================= MODALES ======================= */
-function openModal(html){
-  document.getElementById('modalBody').innerHTML = html;
-  document.getElementById('overlay').classList.add('open');
-}
-function closeModal(){ document.getElementById('overlay').classList.remove('open'); }
-document.getElementById('overlay').addEventListener('click', e=>{ if(e.target.id==='overlay') closeModal(); });
-
-function modalNuevoEmpleado(){
-  openModal(`
-    <h3>Dar de alta</h3>
-    <form id="formAlta">
-      <div class="field-row">
-        <div class="field"><label>Nombre completo</label><input required name="nombre"></div>
-        <div class="field"><label>DNI (Documento Nacional de Identidad)</label><input required name="dni" placeholder="0000-0000-00000" maxlength="15"></div>
-      </div>
-      <div class="field-row">
-        <div class="field"><label>Puesto funcional</label><input required name="puestoFuncional"></div>
-        <div class="field"><label>Puesto nominal</label><input required name="puestoNominal"></div>
-      </div>
-      <div class="field"><label>Departamento</label><input required name="departamento"></div>
-      <div class="field"><label>Categoría vacacional (Ley de Servicio Civil)</label>
-        <select name="categoriaVacacional">
-          <option value="General">General (todo el personal, excepto médicos y enfermería)</option>
-          <option value="Enfermería">Enfermería</option>
-          <option value="Médico">Médico</option>
-        </select>
-      </div>
-      <div class="field-row">
-        <div class="field"><label>Fecha de ingreso</label><input required type="date" name="fechaIngreso" value="${todayISO()}"></div>
-        <div class="field"><label>Tipo de contrato</label>
-          <select name="tipoContrato" id="selTipoContrato">
-            <option>Permanencia</option><option>Definido</option><option>Interinato</option><option>Por obra determinada</option>
-          </select>
-        </div>
-      </div>
-      <div class="field" id="wrapFechaFin" style="display:none;"><label>Fecha de fin de contrato</label><input type="date" name="fechaFinContrato"></div>
-
-      <div id="wrapPermanencia" style="display:none;">
-        <div class="field-row">
-          <div class="field"><label>Gerencia administrativa</label><input name="gerenciaAdministrativa"></div>
-          <div class="field"><label>Número de puesto</label><input name="numeroPuesto"></div>
-        </div>
-        <div class="field-row">
-          <div class="field"><label>Grupo</label><input name="grupo"></div>
-          <div class="field"><label>Nivel</label><input name="nivel"></div>
-        </div>
-        <div class="field"><label>Sueldo</label><input type="number" step="0.01" min="0" name="sueldoPermanencia"></div>
-      </div>
-
-      <div id="wrapDefinido" style="display:none;">
-        <div class="field-row">
-          <div class="field"><label>Sueldo</label><input type="number" step="0.01" min="0" name="sueldoDefinido"></div>
-          <div class="field"><label>Número de contrato</label><input name="numeroContrato"></div>
-        </div>
-      </div>
-
-      <div class="modal-actions">
-        <button type="button" class="btn" onclick="closeModal()">Cancelar</button>
-        <button type="submit" class="btn btn-primary">Dar de alta</button>
-      </div>
-    </form>
-  `);
-  const sel = document.getElementById('selTipoContrato');
-  const toggleFin = ()=>{
-    const v = sel.value;
-    document.getElementById('wrapFechaFin').style.display = v==='Permanencia' ? 'none' : 'block';
-    document.getElementById('wrapPermanencia').style.display = v==='Permanencia' ? 'block' : 'none';
-    document.getElementById('wrapDefinido').style.display = v==='Definido' ? 'block' : 'none';
-  };
-  sel.addEventListener('change', toggleFin); toggleFin();
-
-  document.getElementById('formAlta').addEventListener('submit', async e=>{
-    e.preventDefault();
-    const f = new FormData(e.target);
-    state.expCounter += 1;
-    const tipoContrato = f.get('tipoContrato');
-    const estado = tipoContrato==='Interinato' ? 'Interinato' : 'Activo';
-    const sueldo = tipoContrato==='Permanencia' ? f.get('sueldoPermanencia') : (tipoContrato==='Definido' ? f.get('sueldoDefinido') : null);
-    const emp = {
-      id:uid(), expediente:state.expCounter, dni:f.get('dni'),
-      nombre:f.get('nombre'), puestoFuncional:f.get('puestoFuncional'), puestoNominal:f.get('puestoNominal'), departamento:f.get('departamento'),
-      fechaIngreso:f.get('fechaIngreso'), tipoContrato,
-      categoriaVacacional: f.get('categoriaVacacional')||'General',
-      fechaFinContrato: tipoContrato==='Permanencia' ? null : (f.get('fechaFinContrato')||null),
-      gerenciaAdministrativa: tipoContrato==='Permanencia' ? (f.get('gerenciaAdministrativa')||null) : null,
-      numeroPuesto: tipoContrato==='Permanencia' ? (f.get('numeroPuesto')||null) : null,
-      grupo: tipoContrato==='Permanencia' ? (f.get('grupo')||null) : null,
-      nivel: tipoContrato==='Permanencia' ? (f.get('nivel')||null) : null,
-      sueldo: sueldo ? Number(sueldo) : null,
-      numeroContrato: tipoContrato==='Definido' ? (f.get('numeroContrato')||null) : null,
-      estado, fechaBaja:null, motivoBaja:null,
-      diasProfilacticos:0, ajusteVacacional:0
-    };
-    state.employees.push(emp);
-    await saveKey('employees', state.employees);
-    await saveKey('expCounter', state.expCounter);
-    closeModal(); renderAll();
-  });
-}
-
 function modalEditarFicha(empId){
   const e = state.employees.find(x=>x.id===empId);
+  if(!e) return;
+
   openModal(`
-    <h3>Editar datos — ${e.nombre}</h3>
+    <h3>Editar ficha — ${e.nombre}</h3>
     <form id="formEditar">
       <div class="field-row">
-        <div class="field"><label>Nombre completo</label><input required name="nombre" value="${e.nombre}"></div>
-        <div class="field"><label>DNI</label><input required name="dni" value="${e.dni||''}" placeholder="0000-0000-00000" maxlength="15"></div>
+        <div class="field"><label>Nombre completo</label><input required name="nombre" value="${e.nombre||''}"></div>
+        <div class="field"><label>DNI</label><input required name="dni" value="${e.dni||''}" maxlength="15"></div>
       </div>
       <div class="field-row">
-        <div class="field"><label>Puesto funcional</label><input required name="puestoFuncional" value="${e.puestoFuncional||''}"></div>
-        <div class="field"><label>Puesto nominal</label><input required name="puestoNominal" value="${e.puestoNominal||''}"></div>
+        <div class="field"><label>Cargo</label><input required name="puestoFuncional" value="${e.puestoFuncional||e.puestoNominal||''}"></div>
+        <div class="field"><label>Dependencia</label><input required name="departamento" value="${e.departamento||''}"></div>
       </div>
-      <div class="field"><label>Departamento</label><input required name="departamento" value="${e.departamento}"></div>
-      <div class="field"><label>Categoría vacacional (Ley de Servicio Civil)</label>
+      <div class="field-row">
+        <div class="field"><label>Modalidad</label><input name="modalidad" value="${e.modalidad||e.tipoContrato||''}"></div>
+        <div class="field"><label>Gerencia / región</label><input name="gerenciaRegion" value="${e.gerenciaRegion||e.gerenciaAdministrativa||''}"></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>Fecha de inicio</label><input required type="date" name="fechaIngreso" value="${e.fechaIngreso||''}"></div>
+        <div class="field"><label>Fecha de finalización</label><input type="date" name="fechaFinContrato" value="${e.fechaFinContrato||''}"></div>
+      </div>
+      <div class="field"><label>Salario</label><input type="number" step="0.01" min="0" name="sueldo" value="${e.sueldo??''}"></div>
+      <div class="field"><label>Categoría vacacional</label>
         <select name="categoriaVacacional">
-          <option value="General" ${(e.categoriaVacacional||'General')==='General'?'selected':''}>General (todo el personal, excepto médicos y enfermería)</option>
+          <option value="General" ${(e.categoriaVacacional||'General')==='General'?'selected':''}>General</option>
           <option value="Enfermería" ${e.categoriaVacacional==='Enfermería'?'selected':''}>Enfermería</option>
           <option value="Médico" ${e.categoriaVacacional==='Médico'?'selected':''}>Médico</option>
         </select>
       </div>
-
-      ${e.tipoContrato==='Permanencia' ? `
-      <div class="field-row">
-        <div class="field"><label>Gerencia administrativa</label><input name="gerenciaAdministrativa" value="${e.gerenciaAdministrativa||''}"></div>
-        <div class="field"><label>Número de puesto</label><input name="numeroPuesto" value="${e.numeroPuesto||''}"></div>
-      </div>
-      <div class="field-row">
-        <div class="field"><label>Grupo</label><input name="grupo" value="${e.grupo||''}"></div>
-        <div class="field"><label>Nivel</label><input name="nivel" value="${e.nivel||''}"></div>
-      </div>
-      <div class="field"><label>Sueldo</label><input type="number" step="0.01" min="0" name="sueldo" value="${e.sueldo||''}"></div>
-      ` : ''}
-      ${e.tipoContrato==='Definido' ? `
-      <div class="field-row">
-        <div class="field"><label>Sueldo</label><input type="number" step="0.01" min="0" name="sueldo" value="${e.sueldo||''}"></div>
-        <div class="field"><label>Número de contrato</label><input name="numeroContrato" value="${e.numeroContrato||''}"></div>
-      </div>
-      ` : ''}
-
       <div class="field-row">
         <div class="field"><label>Días profilácticos asignados</label><input type="number" min="0" name="diasProfilacticos" value="${e.diasProfilacticos||0}"></div>
-        <div class="field"><label>Ajuste manual vacaciones anuales (+/-)</label><input type="number" name="ajusteVacacional" value="${e.ajusteVacacional||0}"></div>
+        <div class="field"><label>Ajuste manual vacaciones (+/-)</label><input type="number" name="ajusteVacacional" value="${e.ajusteVacacional||0}"></div>
       </div>
-      <div class="field-note">El ajuste manual corrige el cálculo automático de vacaciones anuales (Ley de Servicio Civil) si un caso particular lo requiere. Los días profilácticos se asignan siempre manualmente, cuando el colaborador los reclama.</div>
       <div class="modal-actions">
         <button type="button" class="btn" onclick="closeModal()">Cancelar</button>
         <button type="submit" class="btn btn-primary">Guardar cambios</button>
       </div>
     </form>
   `);
+
   document.getElementById('formEditar').addEventListener('submit', async ev=>{
     ev.preventDefault();
     const f = new FormData(ev.target);
-    e.nombre=f.get('nombre'); e.dni=f.get('dni'); e.puestoFuncional=f.get('puestoFuncional'); e.puestoNominal=f.get('puestoNominal'); e.departamento=f.get('departamento');
+    e.nombre=f.get('nombre');
+    e.dni=f.get('dni');
+    e.puestoFuncional=f.get('puestoFuncional');
+    e.puestoNominal=f.get('puestoFuncional');
+    e.departamento=f.get('departamento');
+    e.modalidad=f.get('modalidad')||'';
+    e.tipoContrato=e.modalidad;
+    e.gerenciaRegion=f.get('gerenciaRegion')||null;
+    e.gerenciaAdministrativa=e.gerenciaRegion;
+    e.fechaIngreso=f.get('fechaIngreso')||null;
+    e.fechaFinContrato=f.get('fechaFinContrato')||null;
+    e.sueldo=f.get('sueldo')?Number(f.get('sueldo')):null;
     e.categoriaVacacional=f.get('categoriaVacacional')||'General';
-    if(e.tipoContrato==='Permanencia'){
-      e.gerenciaAdministrativa=f.get('gerenciaAdministrativa')||null;
-      e.numeroPuesto=f.get('numeroPuesto')||null;
-      e.grupo=f.get('grupo')||null;
-      e.nivel=f.get('nivel')||null;
-      e.sueldo=f.get('sueldo')?Number(f.get('sueldo')):null;
-    }
-    if(e.tipoContrato==='Definido'){
-      e.sueldo=f.get('sueldo')?Number(f.get('sueldo')):null;
-      e.numeroContrato=f.get('numeroContrato')||null;
-    }
     e.diasProfilacticos=Number(f.get('diasProfilacticos'))||0;
     e.ajusteVacacional=Number(f.get('ajusteVacacional'))||0;
     await saveKey('employees', state.employees);
-    closeModal(); renderFicha();
+    closeModal();
+    renderFicha();
   });
 }
 
@@ -2186,10 +1449,20 @@ function bindPageEvents(){
 
   if(state.page==='indicadores'){
     $('#btnNuevoIndicador')?.addEventListener('click', modalNuevoIndicador);
-    $('#inputPlantilla')?.addEventListener('change', async e=>{
-      const v = Number(e.target.value)||337;
-      state.plantillaTotal = v;
-      await saveKey('plantillaTotal', v);
+    $('#indicadorMes')?.addEventListener('change', e=>{
+      state.indicatorMonth = e.target.value || todayISO().slice(0,7);
+      renderAll();
+    });
+    $('#btnIndicadorPrev')?.addEventListener('click', ()=>{
+      const [y,m]=state.indicatorMonth.split('-').map(Number);
+      const d=new Date(y,m-2,1);
+      state.indicatorMonth=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+      renderAll();
+    });
+    $('#btnIndicadorNext')?.addEventListener('click', ()=>{
+      const [y,m]=state.indicatorMonth.split('-').map(Number);
+      const d=new Date(y,m,1);
+      state.indicatorMonth=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
       renderAll();
     });
     document.querySelectorAll('[data-delindicador]').forEach(b=>b.addEventListener('click', async ()=>{
@@ -2223,3 +1496,4 @@ function bindFichaEvents(){
 </script>
 </body>
 </html>
+
