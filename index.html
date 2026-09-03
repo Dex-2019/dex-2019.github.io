@@ -768,6 +768,19 @@ function empAbsences(empId,tipo){
   return state.absences.filter(a=>a.employeeId===empId && (!tipo || a.tipo===tipo));
 }
 function sumDias(list){ return list.reduce((s,a)=>s+(a.dias||0),0); }
+function diasDelAusentismoEnMes(a, mes){
+  if(!a || !a.fechaInicio || !a.fechaFin || !mes) return 0;
+  const inicioMes=mes+'-01';
+  const [y,m]=mes.split('-').map(Number);
+  const finMes=new Date(y,m,0);
+  const finMesISO=`${finMes.getFullYear()}-${String(finMes.getMonth()+1).padStart(2,'0')}-${String(finMes.getDate()).padStart(2,'0')}`;
+  const inicio=a.fechaInicio>inicioMes?a.fechaInicio:inicioMes;
+  const fin=a.fechaFin<finMesISO?a.fechaFin:finMesISO;
+  if(inicio>fin) return 0;
+  return diasAusenciaPorTipo(a.tipo,inicio,fin);
+}
+function sumDiasMes(list, mes){ return list.reduce((s,a)=>s+diasDelAusentismoEnMes(a,mes),0); }
+
 function saldoAnual(emp){
   const tomados = sumDias(empAbsences(emp.id,'Vacaciones anuales'));
   return vacAccrued(emp.fechaIngreso, emp.categoriaVacacional||'General') - tomados + (emp.ajusteVacacional||0);
@@ -812,7 +825,7 @@ function justificadoPorArea(){
 function personasConAusenciaMes(tipos, mesActual){
   const set = new Set();
   state.absences.forEach(a=>{
-    if(tipos.includes(a.tipo) && a.fechaInicio.slice(0,7)===mesActual) set.add(a.employeeId);
+    if(tipos.includes(a.tipo) && diasDelAusentismoEnMes(a,mesActual)>0) set.add(a.employeeId);
   });
   return set.size;
 }
@@ -874,14 +887,14 @@ function pageDashboard(){
   const mesActual = todayISO().slice(0,7);
   const t = todayISO();
 
-  const ausMes = state.absences.filter(a=> AUSENTISMO_TYPES.includes(a.tipo) && a.fechaInicio.slice(0,7)===mesActual);
-  const diasAusMes = sumDias(ausMes);
+  const ausMes = state.absences.filter(a=> AUSENTISMO_TYPES.includes(a.tipo) && diasDelAusentismoEnMes(a,mesActual)>0);
+  const diasAusMes = sumDiasMes(ausMes,mesActual);
   const diasLaborablesMes = 22;
   const baseEmpleados = Math.max(1, activeEmployees().length);
   const tasaAusentismo = ((diasAusMes/(baseEmpleados*diasLaborablesMes))*100).toFixed(1);
 
   const porCategoria = ABSENCE_TYPES.map(tipo=>({
-    tipo, dias: sumDias(state.absences.filter(a=>a.tipo===tipo && a.fechaInicio.slice(0,7)===mesActual))
+    tipo, dias: sumDiasMes(state.absences.filter(a=>a.tipo===tipo && diasDelAusentismoEnMes(a,mesActual)>0),mesActual)
   })).filter(c=>c.dias>0).sort((a,b)=>b.dias-a.dias);
   const maxDias = Math.max(1,...porCategoria.map(c=>c.dias));
 
@@ -1155,20 +1168,20 @@ function pageAusentismo(){
 /* ======================= PÁGINA: INDICADORES ======================= */
 function pageIndicadores(){
   const now = new Date();
-  const mesActual = now.toISOString().slice(0,7);
-  const ausMes = state.absences.filter(a=>AUSENTISMO_TYPES.includes(a.tipo) && a.fechaInicio.slice(0,7)===mesActual);
-  const diasAusMes = sumDias(ausMes);
+  const mesActual = todayISO().slice(0,7);
+  const ausMes = state.absences.filter(a=>AUSENTISMO_TYPES.includes(a.tipo) && diasDelAusentismoEnMes(a,mesActual)>0);
+  const diasAusMes = sumDiasMes(ausMes,mesActual);
   const baseEmpleados = Math.max(1, activeEmployees().length);
   const tasaMensual = ((diasAusMes/(baseEmpleados*22))*100).toFixed(1);
   const promedioPorEmpleado = (diasAusMes/baseEmpleados).toFixed(1);
 
-  const noJustificado = sumDias(state.absences.filter(a=>a.tipo==='Permiso NO justificado' && a.fechaInicio.slice(0,7)===mesActual));
+  const noJustificado = sumDiasMes(state.absences.filter(a=>a.tipo==='Permiso NO justificado' && diasDelAusentismoEnMes(a,mesActual)>0),mesActual);
 
   const porDepto = {};
   activeEmployees().forEach(e=>{ porDepto[e.departamento] = porDepto[e.departamento]||{dias:0,empleados:0}; porDepto[e.departamento].empleados++; });
-  state.absences.filter(a=>AUSENTISMO_TYPES.includes(a.tipo) && a.fechaInicio.slice(0,7)===mesActual).forEach(a=>{
+  state.absences.filter(a=>AUSENTISMO_TYPES.includes(a.tipo) && diasDelAusentismoEnMes(a,mesActual)>0).forEach(a=>{
     const emp = state.employees.find(e=>e.id===a.employeeId);
-    if(emp && porDepto[emp.departamento]) porDepto[emp.departamento].dias += a.dias;
+    if(emp && porDepto[emp.departamento]) porDepto[emp.departamento].dias += diasDelAusentismoEnMes(a,mesActual);
   });
   const deptoRows = Object.entries(porDepto).sort((a,b)=>b[1].dias-a[1].dias);
 
@@ -1186,9 +1199,9 @@ function pageIndicadores(){
   const percVacaciones = personasConAusenciaMes(PERC_VACACIONES, mesActual);
   const percIncapacidades = personasConAusenciaMes(PERC_INCAPACIDADES, mesActual);
   const percPct = n => plantilla ? ((n/plantilla)*100).toFixed(1) : '0.0';
-  const absMesTodas = state.absences.filter(a=>a.fechaInicio.slice(0,7)===mesActual);
-  const totalDiasFaltadosMes = sumDias(absMesTodas);
-  const totalHorasFaltadasMes = absMesTodas.reduce((s,a)=> s + (a.dias||0)*8 + (a.horas||0), 0);
+  const absMesTodas = state.absences.filter(a=>diasDelAusentismoEnMes(a,mesActual)>0);
+  const totalDiasFaltadosMes = sumDiasMes(absMesTodas,mesActual);
+  const totalHorasFaltadasMes = absMesTodas.reduce((s,a)=> s + diasDelAusentismoEnMes(a,mesActual)*8 + (a.tipo==='Permiso por horas' ? (a.horas||0) : 0), 0);
 
   return `
   <div class="topbar">
@@ -1469,35 +1482,104 @@ function sumarDiasCalendario(iso, cantidad){
   return out;
 }
 
-function generarTramosMarcas(marcas, empId, existentes){
-  // Convierte las marcas diarias del Excel en tramos consecutivos.
-  // Antes de crear un tramo se excluyen días ya cubiertos por una ausencia existente,
-  // incluso si la importación anterior los guardó como registros individuales.
-  const cubiertas=fecha=>{
-    return existentes.some(a=>{
-      if(a.employeeId!==empId || a.tipo!==fecha.tipo) return false;
-      return a.fechaInicio<=fecha.fecha && a.fechaFin>=fecha.fecha;
-    });
-  };
+function diasAusenciaPorTipo(tipo, inicio, fin){
+  if(!inicio || !fin) return 0;
+  if(tipo==='Permiso por horas') return 0;
+  return VACATION_TYPES.includes(tipo) ? businessDaysBetween(inicio,fin) : daysBetween(inicio,fin);
+}
+function intervalosConectados(inicio1, fin1, inicio2, fin2){
+  // Se consideran parte del mismo ausentismo si se solapan o si uno empieza
+  // exactamente al día siguiente del otro. Esto permite reconstruir un permiso
+  // que cruza de un mes a otro cuando cada mes se importa por separado.
+  const a=new Date(inicio1+'T00:00:00');
+  const b=new Date(fin1+'T00:00:00');
+  const c=new Date(inicio2+'T00:00:00');
+  const d=new Date(fin2+'T00:00:00');
+  const dia=86400000;
+  return c.getTime()<=b.getTime()+dia && a.getTime()<=d.getTime()+dia;
+}
+function integrarTramoAusencia(employeeId, tipo, fechaInicio, fechaFin, horas, nota){
+  // Los permisos por horas se mantienen como registros independientes porque
+  // su duración depende de las horas y no de un tramo de días consecutivos.
+  if(tipo==='Permiso por horas'){
+    const existe=state.absences.find(a=>a.employeeId===employeeId && a.tipo===tipo &&
+      a.fechaInicio===fechaInicio && a.fechaFin===fechaFin && Number(a.horas||0)===Number(horas||0));
+    if(existe) return {created:false, merged:false, duplicate:true};
+    state.absences.push({id:uid(),employeeId,tipo,fechaInicio,fechaFin,dias:0,horas:horas||null,nota,createdAt:todayISO()});
+    return {created:true,merged:false,duplicate:false};
+  }
 
+  // Reunimos cualquier registro existente del mismo empleado/tipo que se
+  // solape o sea inmediatamente contiguo. Esto es lo que permite que:
+  // 03/09-30/09 + 01/10-31/10 + 01/11-10/11 = 03/09-10/11.
+  let inicio=fechaInicio, fin=fechaFin;
+  let candidatos=[];
+  let cambio=true;
+  while(cambio){
+    cambio=false;
+    const encontrados=state.absences.filter(a=>
+      a.employeeId===employeeId && a.tipo===tipo &&
+      intervalosConectados(inicio,fin,a.fechaInicio,a.fechaFin)
+    );
+    for(const a of encontrados){
+      if(!candidatos.some(x=>x.id===a.id)){
+        candidatos.push(a);
+        const nuevoInicio=inicio<a.fechaInicio?inicio:a.fechaInicio;
+        const nuevoFin=fin>a.fechaFin?fin:a.fechaFin;
+        if(nuevoInicio!==inicio || nuevoFin!==fin){inicio=nuevoInicio;fin=nuevoFin;cambio=true;}
+      }
+    }
+  }
+
+  if(candidatos.length){
+    // Conservamos el primer ID para no romper referencias existentes.
+    const principal=candidatos[0];
+    principal.fechaInicio=inicio;
+    principal.fechaFin=fin;
+    principal.dias=diasAusenciaPorTipo(tipo,inicio,fin);
+    principal.horas=null;
+    if(nota && (!principal.nota || principal.nota.indexOf('Importado desde')===-1)) principal.nota=nota;
+    state.absences=state.absences.filter(a=>!candidatos.slice(1).some(x=>x.id===a.id));
+    return {created:false,merged:true,duplicate:false};
+  }
+
+  state.absences.push({id:uid(),employeeId,tipo,fechaInicio,fechaFin,
+    dias:diasAusenciaPorTipo(tipo,fechaInicio,fechaFin),horas:null,nota,createdAt:todayISO()});
+  return {created:true,merged:false,duplicate:false};
+}
+function normalizarAusenciasContinuas(){
+  // Limpia registros antiguos que hayan quedado como días individuales por
+  // importaciones anteriores y los vuelve a convertir en tramos reales.
+  let hubo=true;
+  while(hubo){
+    hubo=false;
+    const lista=state.absences.slice();
+    for(const base of lista){
+      if(base.tipo==='Permiso por horas') continue;
+      const relacionados=state.absences.filter(a=>a.id!==base.id && a.employeeId===base.employeeId &&
+        a.tipo===base.tipo && intervalosConectados(base.fechaInicio,base.fechaFin,a.fechaInicio,a.fechaFin));
+      if(!relacionados.length) continue;
+      let inicio=base.fechaInicio, fin=base.fechaFin;
+      relacionados.forEach(a=>{if(a.fechaInicio<inicio)inicio=a.fechaInicio;if(a.fechaFin>fin)fin=a.fechaFin;});
+      base.fechaInicio=inicio; base.fechaFin=fin; base.dias=diasAusenciaPorTipo(base.tipo,inicio,fin); base.horas=null;
+      const ids=new Set(relacionados.map(a=>a.id));
+      state.absences=state.absences.filter(a=>!ids.has(a.id));
+      hubo=true;
+      break;
+    }
+  }
+}
+
+function generarTramosMarcas(marcas, empId, existentes){
+  // Las marcas del calendario que son consecutivas y del mismo tipo forman
+  // un único ausentismo. El tramo puede continuar en otro mes; esa continuidad
+  // se resuelve al integrar el tramo con los registros ya importados.
   const nuevas=[];
   const orden=marcas.slice().sort((a,b)=>a.fecha.localeCompare(b.fecha));
   let tramo=null;
-
-  const cerrar=()=>{
-    if(!tramo) return;
-    nuevas.push({...tramo});
-    tramo=null;
-  };
-
+  const cerrar=()=>{if(tramo){nuevas.push({...tramo});tramo=null;}};
   for(const marca of orden){
-    if(cubiertas(marca)) { cerrar(); continue; }
-
-    if(!tramo){
-      tramo={tipo:marca.tipo,fechaInicio:marca.fecha,fechaFin:marca.fecha};
-      continue;
-    }
-
+    if(!tramo){tramo={tipo:marca.tipo,fechaInicio:marca.fecha,fechaFin:marca.fecha};continue;}
     const siguiente=sumarDiasCalendario(tramo.fechaFin,1)[0];
     if(tramo.tipo===marca.tipo && siguiente===marca.fecha){
       tramo.fechaFin=marca.fecha;
@@ -1526,7 +1608,7 @@ function modalImportarMes(){
       <strong>I</strong> = Incapacidad Médica,
       <strong>M</strong> = Maternidad y
       <strong>H</strong> = Permiso por Hora.
-      El sistema leerá directamente las marcas de cada empleado.
+      El sistema leerá directamente las marcas de cada empleado y <strong>consolidará automáticamente los tramos que continúen de un mes al siguiente</strong>. Por ejemplo: 03/09–30/09 + 01/10–31/10 + 01/11–10/11 se guardará como un solo ausentismo del 03/09 al 10/11.
     </div>
     <form id="formImportarMes">
       <div class="field"><label>Archivo del mes</label><input required type="file" id="archivoAusentismo" accept=".xlsx,.xls,.csv"></div>
@@ -1614,7 +1696,6 @@ function modalImportarMes(){
         await saveKey('expCounter',state.expCounter);
 
         // Convertir las marcas del calendario en tramos de ausentismo.
-        const existentesIniciales=state.absences.slice();
         for(const item of hospital.empleados){
           const empId=byName.get(norm(item.nombre.trim()));
           if(!empId) continue;
@@ -1622,40 +1703,20 @@ function modalImportarMes(){
           const marcasMes=item.marcas.filter(m=>m.fecha.slice(0,7)===mes);
           marcasReconocidas+=marcasMes.length;
 
-          const tramos=generarTramosMarcas(marcasMes,empId,existentesIniciales.concat(state.absences));
+          const tramos=generarTramosMarcas(marcasMes,empId,state.absences);
           for(const t of tramos){
-            // Permiso por horas no trae cantidad de horas en este formato.
-            // Si H aparece, se registra como permiso por horas con horas nulas.
-            const dias=t.tipo==='Permiso por horas'
-              ? 0
-              : (VACATION_TYPES.includes(t.tipo)
-                ? businessDaysBetween(t.fechaInicio,t.fechaFin)
-                : daysBetween(t.fechaInicio,t.fechaFin));
-
-            const yaExiste=state.absences.some(a=>
-              a.employeeId===empId &&
-              a.tipo===t.tipo &&
-              a.fechaInicio===t.fechaInicio &&
-              a.fechaFin===t.fechaFin
+            const resultado=integrarTramoAusencia(
+              empId,t.tipo,t.fechaInicio,t.fechaFin,null,
+              `Importado desde ${file.name} (${mes})`
             );
-
-            if(yaExiste){duplicadas++;continue;}
-
-            state.absences.push({
-              id:uid(),
-              employeeId:empId,
-              tipo:t.tipo,
-              fechaInicio:t.fechaInicio,
-              fechaFin:t.fechaFin,
-              dias,
-              horas:t.tipo==='Permiso por horas'?null:null,
-              nota:`Importado desde ${file.name} (${mes})`,
-              createdAt:todayISO()
-            });
-            ausCreadas++;
+            if(resultado.created) ausCreadas++;
+            if(resultado.duplicate) duplicadas++;
           }
         }
 
+        // Si existían importaciones antiguas que habían quedado día por día,
+        // las consolidamos ahora en sus tramos reales.
+        normalizarAusenciasContinuas();
         await saveKey('absences',state.absences);
         closeModal();
         renderAll();
