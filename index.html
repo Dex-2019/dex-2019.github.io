@@ -1298,7 +1298,9 @@ function normalizarTipoAusentismo(v){
     'maternidad':'Maternidad','permiso por dia':'Permiso por día','permiso día':'Permiso por día','permiso dia':'Permiso por día',
     'permiso no justificado':'Permiso NO justificado','permiso no justificada':'Permiso NO justificado',
     'permiso por horas':'Permiso por horas','permiso horas':'Permiso por horas','horas':'Permiso por horas',
-    'duelo':'Duelo','tiempo compensatorio':'Tiempo Compensatorio'
+    'duelo':'Duelo','tiempo compensatorio':'Tiempo Compensatorio',
+    'p':'Permiso por día','x':'Permiso NO justificado','d':'Duelo',
+    'h':'Permiso por horas','i':'Incapacidad médica','m':'Maternidad'
   };
   return map[x] || String(v??'').trim();
 }
@@ -1387,42 +1389,305 @@ function buscarCol(row,nombres){
   return '';
 }
 
+function detectarFormatoCalendarioHospital(sheet){
+  const matriz=XLSX.utils.sheet_to_json(sheet,{header:1,defval:'',raw:true,blankrows:false});
+  if(!matriz.length) return null;
+
+  // El formato del Hospital usa:
+  // fila con fechas -> fila de encabezados -> una fila por empleado.
+  let headerRow=-1, nombreCol=-1;
+  for(let i=0;i<Math.min(matriz.length,40);i++){
+    const fila=matriz[i]||[];
+    for(let c=0;c<fila.length;c++){
+      const h=normalizarEncabezado(fila[c]);
+      if(h==='nombre completo del empleado' || h.includes('nombre completo del empleado')){
+        headerRow=i; nombreCol=c; break;
+      }
+    }
+    if(headerRow>=0) break;
+  }
+  if(headerRow<1) return null;
+
+  // Busca hacia arriba la fila que contiene las fechas diarias.
+  let dateRow=-1, dateCols=[];
+  for(let i=headerRow-1;i>=Math.max(0,headerRow-4);i--){
+    const cols=[];
+    (matriz[i]||[]).forEach((v,c)=>{
+      if(excelDateToISO(v)) cols.push({col:c,iso:excelDateToISO(v)});
+    });
+    if(cols.length>=5){ dateRow=i; dateCols=cols; break; }
+  }
+  if(dateRow<0) return null;
+
+  const depCol=(matriz[headerRow]||[]).findIndex(v=>{
+    const h=normalizarEncabezado(v);
+    return h==='sala depto servicio' || h.includes('sala depto') || h.includes('departamento');
+  });
+
+  const codigoMap={
+    'VA':'Vacaciones anuales',
+    'VP':'Vacaciones profilácticas',
+    'P':'Permiso por día',
+    'X':'Permiso NO justificado',
+    'D':'Duelo',
+    'H':'Permiso por horas',
+    'I':'Incapacidad médica',
+    'M':'Maternidad'
+  };
+
+  const empleados=[];
+  for(let r=headerRow+1;r<matriz.length;r++){
+    const fila=matriz[r]||[];
+    const nombre=String(fila[nombreCol]??'').trim();
+    if(!nombre) continue;
+
+    // El archivo tiene una sección de totales después del personal.
+    const nombreNorm=normalizarTexto(nombre);
+    if(nombreNorm.includes('total inasistencias') || nombreNorm==='totales') break;
+
+    const departamento=depCol>=0 ? String(fila[depCol]??'').trim() : '';
+    const marcas=[];
+    for(const dc of dateCols){
+      const iso=dc.iso;
+      const valor=String(fila[dc.col]??'').trim().toUpperCase();
+      const tipo=codigoMap[valor];
+      if(tipo) marcas.push({fecha:iso,tipo});
+    }
+    empleados.push({nombre,departamento,marcas});
+  }
+
+  return {empleados,dateRow,headerRow,dateCols,score:3};
+}
+
+function sumarDiasCalendario(iso, cantidad){
+  const out=[];
+  const d=new Date(iso+'T00:00:00');
+  for(let i=0;i<cantidad;i++){
+    out.push(`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`);
+    d.setDate(d.getDate()+1);
+  }
+  return out;
+}
+
+function generarTramosMarcas(marcas, empId, existentes){
+  // Convierte las marcas diarias del Excel en tramos consecutivos.
+  // Antes de crear un tramo se excluyen días ya cubiertos por una ausencia existente,
+  // incluso si la importación anterior los guardó como registros individuales.
+  const cubiertas=fecha=>{
+    return existentes.some(a=>{
+      if(a.employeeId!==empId || a.tipo!==fecha.tipo) return false;
+      return a.fechaInicio<=fecha.fecha && a.fechaFin>=fecha.fecha;
+    });
+  };
+
+  const nuevas=[];
+  const orden=marcas.slice().sort((a,b)=>a.fecha.localeCompare(b.fecha));
+  let tramo=null;
+
+  const cerrar=()=>{
+    if(!tramo) return;
+    nuevas.push({...tramo});
+    tramo=null;
+  };
+
+  for(const marca of orden){
+    if(cubiertas(marca)) { cerrar(); continue; }
+
+    if(!tramo){
+      tramo={tipo:marca.tipo,fechaInicio:marca.fecha,fechaFin:marca.fecha};
+      continue;
+    }
+
+    const siguiente=sumarDiasCalendario(tramo.fechaFin,1)[0];
+    if(tramo.tipo===marca.tipo && siguiente===marca.fecha){
+      tramo.fechaFin=marca.fecha;
+    }else{
+      cerrar();
+      tramo={tipo:marca.tipo,fechaInicio:marca.fecha,fechaFin:marca.fecha};
+    }
+  }
+  cerrar();
+  return nuevas;
+}
+
 function modalImportarMes(){
   openModal(`
     <h3>Importar ausentismo mensual</h3>
     <div class="import-note">
-      Puedes importar <strong>cualquier mes de 2026, desde enero en adelante</strong>. Las cargas son acumulativas y los registros existentes no se duplican.
-      El sistema ahora detecta automáticamente la fila de encabezados y acepta nombres de columnas como <strong>Nombre del empleado, Tipo de ausentismo, Fecha inicio, Fecha fin, Horas, DNI y Departamento</strong>, aunque tengan acentos o palabras adicionales.
+      <strong>Formato del Hospital Dr. Salvador Paredes detectado.</strong>
+      Puedes cargar enero, febrero, marzo... y cualquier mes posterior. Las importaciones son acumulativas y no reemplazan los meses anteriores.
+      <br><br>
+      El archivo mensual puede tener el calendario con los días en columnas y códigos:
+      <strong>VA</strong> = Vacaciones Anuales,
+      <strong>VP</strong> = Vacaciones Profilácticas,
+      <strong>P</strong> = Permiso Personal,
+      <strong>X</strong> = Permiso NO Justificado,
+      <strong>D</strong> = Duelo,
+      <strong>I</strong> = Incapacidad Médica,
+      <strong>M</strong> = Maternidad y
+      <strong>H</strong> = Permiso por Hora.
+      El sistema leerá directamente las marcas de cada empleado.
     </div>
     <form id="formImportarMes">
       <div class="field"><label>Archivo del mes</label><input required type="file" id="archivoAusentismo" accept=".xlsx,.xls,.csv"></div>
-      <div class="field"><label>Mes de referencia (opcional)</label><input type="month" name="mes" value="${todayISO().slice(0,7)}"></div>
-      <div class="field-note">Si el archivo tiene títulos antes de la tabla, el sistema intentará encontrar automáticamente la fila de encabezados.</div>
+      <div class="field"><label>Mes de referencia</label><input required type="month" name="mes" value="${todayISO().slice(0,7)}"></div>
+      <div class="field-note">Se importarán únicamente las fechas que correspondan al mes seleccionado. El 1 de octubre que aparece al final del calendario de septiembre, por ejemplo, no se mezclará con septiembre.</div>
       <div class="modal-actions">
         <button type="button" class="btn" onclick="closeModal()">Cancelar</button>
         <button type="submit" class="btn btn-primary">Importar y actualizar dashboard</button>
       </div>
     </form>
   `);
+
   document.getElementById('formImportarMes').addEventListener('submit', async ev=>{
     ev.preventDefault();
     const file=document.getElementById('archivoAusentismo').files[0];
+    const mes=document.querySelector('#formImportarMes [name="mes"]').value;
     if(!file){alert('Selecciona un archivo.');return;}
+    if(!mes){alert('Selecciona el mes de referencia.');return;}
+
     try{
       const data=await file.arrayBuffer();
       const wb=XLSX.read(data,{type:'array',cellDates:true});
+
+      // 1) Primero intentamos el formato real del Hospital.
+      let hospital=null;
+      for(const name of wb.SheetNames){
+        const p=detectarFormatoCalendarioHospital(wb.Sheets[name]);
+        if(p && p.empleados.length){
+          if(!hospital || p.empleados.length>hospital.empleados.length) hospital=p;
+        }
+      }
+
+      if(hospital){
+        const norm=s=>normalizarTexto(s);
+        const byDni=new Map(state.employees.filter(e=>e.dni).map(e=>[norm(e.dni),e.id]));
+        const byName=new Map(state.employees.map(e=>[norm(e.nombre),e.id]));
+
+        let empleadosNuevos=0, empleadosExistentes=0, ausCreadas=0, duplicadas=0, marcasReconocidas=0;
+
+        // Crear empleados que aparezcan en el archivo y todavía no estén en Personal.
+        for(const item of hospital.empleados){
+          const nombre=item.nombre.trim();
+          const existente=byName.get(norm(nombre));
+          if(existente){
+            empleadosExistentes++;
+            // Actualizamos únicamente el departamento cuando el Excel lo trae.
+            const emp=state.employees.find(e=>e.id===existente);
+            if(emp && item.departamento && (!emp.departamento || emp.departamento==='Por definir')){
+              emp.departamento=item.departamento;
+            }
+            continue;
+          }
+
+          state.expCounter+=1;
+          const nuevo={
+            id:uid(),
+            expediente:state.expCounter,
+            dni:'',
+            nombre,
+            puestoFuncional:'Por definir',
+            puestoNominal:'Por definir',
+            departamento:item.departamento||'Por definir',
+            fechaIngreso:null,
+            tipoContrato:'Permanencia',
+            categoriaVacacional:'General',
+            fechaFinContrato:null,
+            gerenciaAdministrativa:null,
+            numeroPuesto:null,
+            grupo:null,
+            nivel:null,
+            sueldo:null,
+            numeroContrato:null,
+            estado:'Activo',
+            fechaBaja:null,
+            motivoBaja:null,
+            diasProfilacticos:0,
+            ajusteVacacional:0
+          };
+          state.employees.push(nuevo);
+          byName.set(norm(nombre),nuevo.id);
+          empleadosNuevos++;
+        }
+
+        await saveKey('employees',state.employees);
+        await saveKey('expCounter',state.expCounter);
+
+        // Convertir las marcas del calendario en tramos de ausentismo.
+        const existentesIniciales=state.absences.slice();
+        for(const item of hospital.empleados){
+          const empId=byName.get(norm(item.nombre.trim()));
+          if(!empId) continue;
+
+          const marcasMes=item.marcas.filter(m=>m.fecha.slice(0,7)===mes);
+          marcasReconocidas+=marcasMes.length;
+
+          const tramos=generarTramosMarcas(marcasMes,empId,existentesIniciales.concat(state.absences));
+          for(const t of tramos){
+            // Permiso por horas no trae cantidad de horas en este formato.
+            // Si H aparece, se registra como permiso por horas con horas nulas.
+            const dias=t.tipo==='Permiso por horas'
+              ? 0
+              : (VACATION_TYPES.includes(t.tipo)
+                ? businessDaysBetween(t.fechaInicio,t.fechaFin)
+                : daysBetween(t.fechaInicio,t.fechaFin));
+
+            const yaExiste=state.absences.some(a=>
+              a.employeeId===empId &&
+              a.tipo===t.tipo &&
+              a.fechaInicio===t.fechaInicio &&
+              a.fechaFin===t.fechaFin
+            );
+
+            if(yaExiste){duplicadas++;continue;}
+
+            state.absences.push({
+              id:uid(),
+              employeeId:empId,
+              tipo:t.tipo,
+              fechaInicio:t.fechaInicio,
+              fechaFin:t.fechaFin,
+              dias,
+              horas:t.tipo==='Permiso por horas'?null:null,
+              nota:`Importado desde ${file.name} (${mes})`,
+              createdAt:todayISO()
+            });
+            ausCreadas++;
+          }
+        }
+
+        await saveKey('absences',state.absences);
+        closeModal();
+        renderAll();
+
+        alert(
+          `Importación completa.\n\n`+
+          `Formato: calendario mensual del Hospital\n`+
+          `Mes importado: ${mes}\n`+
+          `Empleados leídos: ${hospital.empleados.length}\n`+
+          `Empleados nuevos: ${empleadosNuevos}\n`+
+          `Empleados ya existentes: ${empleadosExistentes}\n`+
+          `Marcas de ausentismo reconocidas: ${marcasReconocidas}\n`+
+          `Ausencias nuevas: ${ausCreadas}\n`+
+          `Registros duplicados omitidos: ${duplicadas}`
+        );
+        return;
+      }
+
+      // 2) Si no es el formato del Hospital, conservamos el importador tabular anterior.
       let parsed=null;
       for(const name of wb.SheetNames){
         const p=leerFilasRobusto(wb.Sheets[name]);
         if(p.rows.length && (!parsed || p.score>parsed.score || p.rows.length>parsed.rows.length)) parsed=p;
       }
       if(!parsed || !parsed.rows.length){alert('No encontré filas con datos en el archivo.');return;}
+
       const rows=parsed.rows, headers=parsed.headers, c=parsed.columnas;
       if(c.nombre<0 && c.dni<0){
-        alert('No pude identificar la columna de empleado. Busca una columna como Nombre, Nombre del empleado, Empleado, Colaborador o DNI.');return;
+        alert('No pude identificar la columna de empleado.');return;
       }
       if(c.tipo<0){
-        alert('No pude identificar la columna de tipo de ausentismo. Busca una columna como Tipo de ausentismo, Ausentismo, Tipo, Motivo o Concepto.');return;
+        alert('No pude identificar la columna de tipo de ausentismo. En el formato del Hospital debe utilizarse el calendario con códigos VA, VP, P, X, D, I, M o H.');return;
       }
 
       const norm=s=>normalizarTexto(s);
@@ -1430,7 +1695,6 @@ function modalImportarMes(){
       const byName=new Map(state.employees.map(e=>[norm(e.nombre),e.id]));
       let empleadosCreados=0, ausCreadas=0, duplicadas=0, omitidas=0;
 
-      // Crear empleados faltantes. Si existe DNI, se usa antes que el nombre.
       for(const row of rows){
         const nombre=String(valorColumna(row,headers,c.nombre)).trim();
         const dni=String(valorColumna(row,headers,c.dni)).trim();
@@ -1466,7 +1730,6 @@ function modalImportarMes(){
         if(!fi && fechaUnica) fi=fechaUnica;
         if(!ff && fechaUnica) ff=fechaUnica;
         let horas=Number(String(valorColumna(row,headers,c.horas)).replace(',','.'))||null;
-        if(tipo==='Permiso por horas' && !fi) { omitidas++; continue; }
         if(!fi){omitidas++;continue;}
         if(!ff) ff=fi;
         if(ff<fi){const tmp=fi;fi=ff;ff=tmp;}
@@ -1483,11 +1746,10 @@ function modalImportarMes(){
       alert(`Importación completa.\n\nHoja detectada: ${parsed.headerRow+1}\nEmpleados nuevos: ${empleadosCreados}\nAusencias nuevas: ${ausCreadas}\nRegistros duplicados omitidos: ${duplicadas}\nFilas omitidas/no reconocidas: ${omitidas}`);
     }catch(err){
       console.error(err);
-      alert('No se pudo leer el archivo. Verifica que sea un Excel/CSV con encabezados y fechas válidas.');
+      alert('No se pudo leer el archivo. Verifica que sea un Excel/CSV válido.');
     }
   });
 }
-
 /* ======================= MODALES ======================= */
 function openModal(html){
   document.getElementById('modalBody').innerHTML = html;
