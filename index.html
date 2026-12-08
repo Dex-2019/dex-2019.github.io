@@ -62,8 +62,8 @@
 
   const TIPOS = { VA: "Vacaciones Anuales", VP: "Vacaciones Profilácticas", I: "Incapacidad Médica" };
 
-        // ============================================================
-  // 4. PARSER DEL EXCEL (Agrupación por Persona, infalible)
+    // ============================================================
+  // 4. PARSER DEL EXCEL (Unificación total por persona)
   // ============================================================
   function parseWorkbook(wb) {
     const sheetName = wb.SheetNames.find(n => /ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE/i.test(n)) || wb.SheetNames[0];
@@ -83,10 +83,10 @@
     const colNombre = headers.findIndex(h => h.includes("NOMBRE COMPLETO"));
     const colArea   = headers.findIndex(h => h.includes("SALA") || h.includes("DEPTO") || h.includes("SERVICIO") || h.includes("AREA"));
 
-    // 1. Encontrar la fila con las FECHAS REALES (buscando 3 filas arriba de los nombres)
+    // Buscar la fila de fechas exactas (buscando hasta 6 filas hacia arriba)
     let fechaRow = null;
-    for (let r = headerRow - 1; r >= Math.max(0, headerRow - 5); r--) {
-      if (rows[r] && rows[r][colArea + 1]) {
+    for (let r = headerRow - 1; r >= Math.max(0, headerRow - 6); r--) {
+      if (rows[r] && rows[r].length > colArea) {
         const testDate = excelSerialToDate(rows[r][colArea + 1]);
         if (testDate) { fechaRow = rows[r]; break; }
       }
@@ -96,7 +96,7 @@
     let colDiaFin = headers.findIndex(h => h.includes("TOTAL DIAS"));
     if (colDiaFin < 0) colDiaFin = colDiaIni + 30;
 
-    // Diccionario: Agrupamos estrictamente por NOMBRE de la persona
+    // Diccionario para agrupar a la persona sin importar cuántas filas o bloques tenga
     const personasMap = new Map();
 
     for (let i = headerRow + 1; i < rows.length; i++) {
@@ -108,14 +108,12 @@
       const nombreKey = norm(nombre);
       const area = (r[colArea] || "").toString().trim();
 
-      // Si no existe en el mapa, lo creamos
       if (!personasMap.has(nombreKey)) {
         personasMap.set(nombreKey, { nombre: norm(nombre), area: norm(area), dias: [] });
       }
 
       const persona = personasMap.get(nombreKey);
 
-      // Recorrer todas las columnas de días de ESTA fila
       for (let c = colDiaIni; c <= colDiaFin; c++) {
         let rawVal = r[c];
         if (rawVal && typeof rawVal === 'object') rawVal = rawVal.v !== undefined ? rawVal.v : rawVal.w;
@@ -123,40 +121,46 @@
         
         if (TIPOS[val]) {
           let fecha = null;
-          // Extraemos la fecha de la cabecera
+          // Tomamos la fecha real de la cabecera de esa columna
           if (fechaRow && fechaRow[c]) {
              fecha = excelSerialToDate(fechaRow[c]);
           }
-          if (!fecha) continue; // Si no hay fecha, ignoramos para no inventar datos
-
-          persona.dias.push({ tipo: val, fecha });
+          if (fecha) {
+            persona.dias.push({ tipo: val, fecha });
+          }
         }
       }
     }
 
     const registrosFinales = [];
 
-    // Ahora procesamos a cada persona individualmente
+    // Procesar cada persona
     for (const p of personasMap.values()) {
       if (p.dias.length === 0) continue;
 
-      // Separar por tipo (VA, VP, I)
+      // Separar los días por tipo (VA, VP, I)
       const porTipo = { VA: [], VP: [], I: [] };
       p.dias.forEach(d => { if (porTipo[d.tipo]) porTipo[d.tipo].push(d.fecha); });
 
-      // Procesar cada tipo de ausencia de esta persona
+      // Crear un solo registro por tipo
       for (const [tipo, fechas] of Object.entries(porTipo)) {
         if (fechas.length === 0) continue;
 
-        // Ordenar fechas
+        // Ordenar fechas cronológicamente
         fechas.sort((a, b) => a - b);
-
+        
         const primeraFecha = fechas[0];
         const ultimaFecha = fechas[fechas.length - 1];
-        const diasTotales = fechas.length; // Suma exacta
+        const diasTotales = fechas.length; // Suma total de días marcados
 
-        // Fecha de entrada (día siguiente a la última fecha)
-        const fechaEntrada = addDays(ultimaFecha, 1);
+        // Calcular fecha de entrada
+        let fechaEntrada = addDays(ultimaFecha, 1);
+        // Si es vacaciones (VA/VP), la entrada se pasa al siguiente día hábil (Lunes)
+        if (tipo === 'VA' || tipo === 'VP') {
+            while (fechaEntrada.getDay() === 0 || fechaEntrada.getDay() === 6) {
+                fechaEntrada = addDays(fechaEntrada, 1);
+            }
+        }
 
         registrosFinales.push({
           nombre: p.nombre,
