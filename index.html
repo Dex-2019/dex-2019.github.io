@@ -62,8 +62,8 @@
 
   const TIPOS = { VA: "Vacaciones Anuales", VP: "Vacaciones Profilácticas", I: "Incapacidad Médica" };
 
-      // ============================================================
-  // 4. PARSER DEL EXCEL (Lectura agnóstica de filas y fechas exactas)
+        // ============================================================
+  // 4. PARSER DEL EXCEL (Agrupación por Persona, infalible)
   // ============================================================
   function parseWorkbook(wb) {
     const sheetName = wb.SheetNames.find(n => /ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE/i.test(n)) || wb.SheetNames[0];
@@ -82,33 +82,40 @@
     const headers = rows[headerRow].map(h => norm(h));
     const colNombre = headers.findIndex(h => h.includes("NOMBRE COMPLETO"));
     const colArea   = headers.findIndex(h => h.includes("SALA") || h.includes("DEPTO") || h.includes("SERVICIO") || h.includes("AREA"));
-    
-    // 1. Encontrar dinámicamente la fila de fechas (buscando hacia arriba)
+
+    // 1. Encontrar la fila con las FECHAS REALES (buscando 3 filas arriba de los nombres)
     let fechaRow = null;
-    for (let r = headerRow - 1; r >= 0; r--) {
-      if (rows[r] && rows[r].length > colArea) {
-        // Verificamos si en la columna D (o área + 1) hay una fecha válida
+    for (let r = headerRow - 1; r >= Math.max(0, headerRow - 5); r--) {
+      if (rows[r] && rows[r][colArea + 1]) {
         const testDate = excelSerialToDate(rows[r][colArea + 1]);
         if (testDate) { fechaRow = rows[r]; break; }
       }
     }
 
-    // Encontrar columnas de días (hasta TOTAL DIAS)
     let colDiaIni = colArea + 1;
     let colDiaFin = headers.findIndex(h => h.includes("TOTAL DIAS"));
-    if (colDiaFin < 0) colDiaFin = colDiaIni + 30; 
+    if (colDiaFin < 0) colDiaFin = colDiaIni + 30;
 
-    // Diccionario para agrupar: Clave = "NOMBRE|TIPO"
-    const consolidadoMap = new Map();
+    // Diccionario: Agrupamos estrictamente por NOMBRE de la persona
+    const personasMap = new Map();
 
     for (let i = headerRow + 1; i < rows.length; i++) {
       const r = rows[i];
       if (!r) continue;
       const nombre = (r[colNombre] || "").toString().trim();
       if (!nombre || /TOTAL|SUBTOTAL|FIRMA|JEFE/i.test(nombre)) continue;
-      const area = (r[colArea] || "").toString().trim();
+      
       const nombreKey = norm(nombre);
+      const area = (r[colArea] || "").toString().trim();
 
+      // Si no existe en el mapa, lo creamos
+      if (!personasMap.has(nombreKey)) {
+        personasMap.set(nombreKey, { nombre: norm(nombre), area: norm(area), dias: [] });
+      }
+
+      const persona = personasMap.get(nombreKey);
+
+      // Recorrer todas las columnas de días de ESTA fila
       for (let c = colDiaIni; c <= colDiaFin; c++) {
         let rawVal = r[c];
         if (rawVal && typeof rawVal === 'object') rawVal = rawVal.v !== undefined ? rawVal.v : rawVal.w;
@@ -116,41 +123,50 @@
         
         if (TIPOS[val]) {
           let fecha = null;
+          // Extraemos la fecha de la cabecera
           if (fechaRow && fechaRow[c]) {
              fecha = excelSerialToDate(fechaRow[c]);
           }
-          // Si no se lee la fecha en esa columna, saltamos el día (para no inventar fechas)
-          if (!fecha) continue;
+          if (!fecha) continue; // Si no hay fecha, ignoramos para no inventar datos
 
-          const key = `${nombreKey}|${val}`;
-          if (!consolidadoMap.has(key)) {
-            consolidadoMap.set(key, { nombre: norm(nombre), area: norm(area), tipo: val, fechas: [] });
-          }
-          consolidadoMap.get(key).fechas.push(fecha);
+          persona.dias.push({ tipo: val, fecha });
         }
       }
     }
 
     const registrosFinales = [];
-    for (const data of consolidadoMap.values()) {
-      // Ordenar fechas cronológicamente
-      data.fechas.sort((a, b) => a - b);
-      
-      const primeraFecha = data.fechas[0];
-      const ultimaFecha = data.fechas[data.fechas.length - 1];
-      const diasTotales = data.fechas.length; // Suma exacta de celdas marcadas
 
-      // La entrada es el día siguiente al último día de ausencia
-      const fechaEntrada = addDays(ultimaFecha, 1);
+    // Ahora procesamos a cada persona individualmente
+    for (const p of personasMap.values()) {
+      if (p.dias.length === 0) continue;
 
-      registrosFinales.push({
-        nombre: data.nombre,
-        area: data.area,
-        tipo: data.tipo,
-        fechaSalida: isoDate(primeraFecha),
-        fechaEntrada: isoDate(fechaEntrada),
-        dias: diasTotales
-      });
+      // Separar por tipo (VA, VP, I)
+      const porTipo = { VA: [], VP: [], I: [] };
+      p.dias.forEach(d => { if (porTipo[d.tipo]) porTipo[d.tipo].push(d.fecha); });
+
+      // Procesar cada tipo de ausencia de esta persona
+      for (const [tipo, fechas] of Object.entries(porTipo)) {
+        if (fechas.length === 0) continue;
+
+        // Ordenar fechas
+        fechas.sort((a, b) => a - b);
+
+        const primeraFecha = fechas[0];
+        const ultimaFecha = fechas[fechas.length - 1];
+        const diasTotales = fechas.length; // Suma exacta
+
+        // Fecha de entrada (día siguiente a la última fecha)
+        const fechaEntrada = addDays(ultimaFecha, 1);
+
+        registrosFinales.push({
+          nombre: p.nombre,
+          area: p.area,
+          tipo: tipo,
+          fechaSalida: isoDate(primeraFecha),
+          fechaEntrada: isoDate(fechaEntrada),
+          dias: diasTotales
+        });
+      }
     }
 
     return registrosFinales;
