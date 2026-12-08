@@ -62,8 +62,8 @@
 
   const TIPOS = { VA: "Vacaciones Anuales", VP: "Vacaciones Profilácticas", I: "Incapacidad Médica" };
 
-     // ============================================================
-  // 4. PARSER DEL EXCEL MENSUAL (Fechas y Días Hábiles/Corridos)
+       // ============================================================
+  // 4. PARSER DEL EXCEL MENSUAL (Fusión de bloques y días hábiles)
   // ============================================================
   function parseWorkbook(wb) {
     const sheetName = wb.SheetNames.find(n => /ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE/i.test(n)) || wb.SheetNames[0];
@@ -85,18 +85,28 @@
     const colArea   = headers.findIndex(h => h.includes("SALA") || h.includes("DEPTO") || h.includes("SERVICIO") || h.includes("AREA"));
     if (colNombre < 0) throw new Error("No se encontró la columna de nombres.");
 
+    // Buscar inicio y fin de las columnas de días
     let colDiaIni = colArea + 1;
     let colDiaFin = headers.findIndex(h => h.includes("TOTAL DIAS"));
     if (colDiaFin < 0) colDiaFin = headers.findIndex(h => h.includes("COLUMNA31"));
     if (colDiaFin < 0) colDiaFin = colDiaIni + 30;
 
-    let fechaRowIndex = headerRow - 1;
-    if (!rows[fechaRowIndex] || rows[fechaRowIndex][colDiaIni] === "") {
-        fechaRowIndex = headerRow - 2; 
-    }
+    // La fila de fechas suele estar 2 filas arriba de los encabezados (Fila 8)
+    let fechaRowIndex = headerRow - 2;
     const fechaRow = rows[fechaRowIndex] || [];
+    
+    // Extraer el Año y Mes del Excel para hacer el cálculo de fechas a prueba de fallos
+    const textoMes = norm(rows[2]?.[5] || ""); // Fila 3, Columna F (MES: ENERO)
+    const textoAnio = norm(rows[2]?.[5] || rows[3]?.[5] || ""); 
+    let anioBase = new Date().getFullYear();
+    let mesBase = new Date().getMonth();
+    const matchAnio = (rows[2]?.join(" ") || "").match(/20\d{2}/);
+    if (matchAnio) anioBase = parseInt(matchAnio[0]);
+    const meses = {ENERO:0, FEBRERO:1, MARZO:2, ABRIL:3, MAYO:4, JUNIO:5, JULIO:6, AGOSTO:7, SEPTIEMBRE:8, OCTUBRE:9, NOVIEMBRE:10, DICIEMBRE:11};
+    for (const [m, idx] of Object.entries(meses)) {
+        if ((rows[2]?.join(" ") || "").toUpperCase().includes(m)) { mesBase = idx; break; }
+    }
 
-    // Estructura para agrupar por persona y tipo
     const consolidadoMap = new Map();
 
     for (let i = headerRow + 1; i < rows.length; i++) {
@@ -106,114 +116,95 @@
       if (!nombre || /TOTAL|SUBTOTAL|FIRMA|JEFE/i.test(nombre)) continue;
       const area = (r[colArea] || "").toString().trim();
 
-      const celdas = [];
+      // Extraer todas las celdas ocupadas de esta persona
+      const celdasPersona = [];
       for (let c = colDiaIni; c <= colDiaFin; c++) {
         let rawVal = r[c];
-        if (rawVal && typeof rawVal === 'object') {
-             rawVal = rawVal.v !== undefined ? rawVal.v : rawVal.w;
-        }
+        if (rawVal && typeof rawVal === 'object') rawVal = rawVal.v !== undefined ? rawVal.v : rawVal.w;
         const val = norm(rawVal);
-        const fecha = excelSerialToDate(fechaRow[c]);
-        celdas.push({ c, val, fecha, fechaValida: fecha !== null });
-      }
-
-      // Extraer bloques individuales
-      let bloque = null;
-      const bloquesRaw = [];
-      for (let k = 0; k < celdas.length; k++) {
-        const { val } = celdas[k];
+        
         if (TIPOS[val]) {
-          if (!bloque || bloque.tipo !== val) {
-            if (bloque) bloquesRaw.push(bloque);
-            bloque = { tipo: val, celdas: [celdas[k]] };
-          } else {
-            bloque.celdas.push(celdas[k]);
-          }
-        } else if (bloque && val !== "") {
-          bloquesRaw.push(bloque);
-          bloque = null;
+          // Calcular la fecha exacta basándonos en la columna (día 1 al 31)
+          const diaDelMes = c - colDiaIni + 1;
+          const fecha = new Date(anioBase, mesBase, diaDelMes);
+          celdasPersona.push({ tipo: val, fecha: fecha, col: c });
         }
       }
-      if (bloque) bloquesRaw.push(bloque);
 
-      // Procesar cada bloque
-      for (const b of bloquesRaw) {
-        const key = `${norm(nombre)}|${b.tipo}`;
-        if (!consolidadoMap.has(key)) {
-          consolidadoMap.set(key, { nombre: norm(nombre), area: norm(area), tipo: b.tipo, celdas: [] });
-        }
-        // Agregar las celdas al consolidado de esta persona y tipo
-        consolidadoMap.get(key).celdas.push(...b.celdas);
-      }
-    }
-
-    // Ahora procesar el consolidado: ordenar fechas, contar días hábiles/corridos, definir inicio/fin real.
-    const registrosFinales = [];
-
-    for (const data of consolidadoMap.values()) {
-      // Ordenar las celdas por fecha (o por columna si no hay fecha)
-      data.celdas.sort((a, b) => {
-        if (a.fechaValida && b.fechaValida) return a.fecha - b.fecha;
-        return a.c - b.c;
+      // Agrupar las celdas por tipo (VA, VP, I)
+      const tiposEnFila = {};
+      celdasPersona.forEach(cel => {
+        if (!tiposEnFila[cel.tipo]) tiposEnFila[cel.tipo] = [];
+        tiposEnFila[cel.tipo].push(cel);
       });
 
-      let diasValidos = 0;
-      let primeraFecha = null;
-      let ultimaFecha = null;
-      let fechaTempAnterior = null;
-
-      for (let i = 0; i < data.celdas.length; i++) {
-        const celda = data.celdas[i];
-        let fechaCelda = celda.fecha;
-
-        // Fallback si no hay fecha válida en el Excel (calcular por posición)
-        if (!fechaCelda) {
-           if (!primeraFecha) fechaCelda = new Date(new Date().getFullYear(), new Date().getMonth(), celda.c);
-           else fechaCelda = addDays(fechaTempAnterior, 1);
-        }
+      // Unificar bloques por tipo
+      for (const [tipo, celdas] of Object.entries(tiposEnFila)) {
+        // Ordenar fechas
+        celdas.sort((a, b) => a.fecha - b.fecha);
         
-        fechaTempAnterior = fechaCelda;
-        const diaSemana = fechaCelda.getDay(); // 0 = Domingo, 6 = Sábado
+        let bloques = [];
+        let bloqueActual = [celdas[0]];
 
-        // Lógica de conteo
-        if (data.tipo === 'I') {
-          // INCAPACIDAD: Corrido (incluye fines de semana)
-          diasValidos++;
-          if (!primeraFecha) primeraFecha = fechaCelda;
-          ultimaFecha = fechaCelda;
-        } else {
-          // VACACIONES (VA / VP): Solo días hábiles (Lunes a Viernes)
-          if (diaSemana !== 0 && diaSemana !== 6) {
-            diasValidos++;
-            if (!primeraFecha) primeraFecha = fechaCelda;
-            ultimaFecha = fechaCelda;
+        for (let k = 1; k < celdas.length; k++) {
+          const difDias = Math.round((celdas[k].fecha - celdas[k-1].fecha) / (1000 * 60 * 60 * 24));
+          
+          // Si la diferencia es mayor a 3 días (ej. saltó un fin de semana largo o cambió de mes), 
+          // consideramos que es un bloque distinto.
+          if (difDias > 3) {
+            bloques.push(bloqueActual);
+            bloqueActual = [celdas[k]];
+          } else {
+            bloqueActual.push(celdas[k]);
+          }
+        }
+        bloques.push(bloqueActual);
+
+        // Procesar cada bloque final
+        for (const b of bloques) {
+          const key = `${norm(nombre)}|${tipo}|${isoDate(b[0].fecha)}`;
+          
+          let diasValidos = 0;
+          let primeraFecha = b[0].fecha;
+          let ultimaFecha = b[0].fecha;
+
+          for (const cel of b) {
+            const diaSemana = cel.fecha.getDay(); // 0=Dom, 6=Sab
+            if (tipo === 'I') {
+              diasValidos++;
+              ultimaFecha = cel.fecha;
+            } else {
+              // VA y VP: Solo días hábiles (Lunes a Viernes)
+              if (diaSemana !== 0 && diaSemana !== 6) {
+                diasValidos++;
+                ultimaFecha = cel.fecha;
+              }
+            }
+          }
+
+          if (diasValidos > 0) {
+            let fechaEntrada = addDays(ultimaFecha, 1);
+            // Si es vacaciones, la entrada no puede caer en fin de semana, se recorre al lunes
+            if (tipo !== 'I') {
+                while (fechaEntrada.getDay() === 0 || fechaEntrada.getDay() === 6) {
+                    fechaEntrada = addDays(fechaEntrada, 1);
+                }
+            }
+
+            consolidadoMap.set(key, {
+              nombre: norm(nombre),
+              area: norm(area),
+              tipo: tipo,
+              fechaSalida: isoDate(primeraFecha),
+              fechaEntrada: isoDate(fechaEntrada),
+              dias: diasValidos
+            });
           }
         }
       }
-
-      if (diasValidos > 0 && primeraFecha && ultimaFecha) {
-        // La fecha de entrada es el día siguiente al último día de ausencia contado
-        let fechaEntrada = addDays(ultimaFecha, 1);
-        
-        // Si es vacaciones, la entrada no puede caer en fin de semana, se recorre al lunes
-        if (data.tipo !== 'I') {
-            while (fechaEntrada.getDay() === 0 || fechaEntrada.getDay() === 6) {
-                fechaEntrada = addDays(fechaEntrada, 1);
-            }
-        }
-
-        registrosFinales.push({
-          nombre: data.nombre,
-          area: data.area,
-          tipo: data.tipo,
-          fechaSalida: isoDate(primeraFecha),
-          fechaEntrada: isoDate(fechaEntrada),
-          dias: diasValidos
-        });
-      }
     }
 
-    return registrosFinales;
+    return Array.from(consolidadoMap.values());
   }
   
   // ============================================================
