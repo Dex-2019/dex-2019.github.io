@@ -3,18 +3,18 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Control de Ausentismo Hospitalario 2026</title>
+<title>Control de Ausentismo Hospitalario</title>
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-  import { getFirestore, collection, doc, setDoc, getDocs, deleteDoc, query, where }
+  import { getFirestore, collection, doc, setDoc, getDocs, deleteDoc }
     from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
   // ============================================================
-  // 1. CONFIGURACIÓN DE FIREBASE — REEMPLAZA CON TUS DATOS
+  // 1. CONFIGURACIÓN DE FIREBASE (Reemplaza con tus datos)
   // ============================================================
   const firebaseConfig = {
-    apiKey: "AIzaSyDYNYxxKXREvKUl0puhjQJf_VWGpLpIU9k",
+   apiKey: "AIzaSyDYNYxxKXREvKUl0puhjQJf_VWGpLpIU9k",
   authDomain: "recursos-humanos-hsp.firebaseapp.com",
   projectId: "recursos-humanos-hsp",
   storageBucket: "recursos-humanos-hsp.firebasestorage.app",
@@ -26,69 +26,46 @@
   const db = getFirestore(app);
 
   // ============================================================
-  // 2. ESTADO GLOBAL
+  // 2. VARIABLES GLOBALES
   // ============================================================
-  let ausencias = [];        // { id, nombre, area, fechaSalida, fechaEntrada, tipo, dias, estado }
-  let filtroArea = "";
-  let filtroEstado = "";
-  let filtroTexto = "";
+  let ausencias = [];        
+  let filtroArea = "", filtroEstado = "", filtroTexto = "";
+  const TIPOS = { VA: "Vacaciones Anuales", VP: "Vacaciones Profilácticas", I: "Incapacidad Médica" };
 
   // ============================================================
   // 3. UTILIDADES
   // ============================================================
   const norm = s => (s || "").toString().trim().toUpperCase().replace(/\s+/g, " ");
-  const excelSerialToDate = (serial) => {
-    if (serial == null || serial === "") return null;
-    if (serial instanceof Date) return serial;
-    const n = Number(serial);
-    if (!isNaN(n) && n > 20000 && n < 80000) {
-      const utc = Math.round((n - 25569) * 86400 * 1000);
-      return new Date(utc);
-    }
-    const d = new Date(serial);
-    return isNaN(d.getTime()) ? null : d;
-  };
-  const fmtDate = d => {
-    if (!d) return "";
-    const dd = String(d.getDate()).padStart(2, "0");
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    return `${dd}/${mm}/${d.getFullYear()}`;
-  };
-  const isoDate = d => {
-    if (!d) return "";
-    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
-  };
+  const isoDate = d => d ? `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}` : "";
   const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+  const fmtDate = d => d ? `${String(d.getDate()).padStart(2,"0")}/${String(d.getMonth()+1).padStart(2,"0")}/${d.getFullYear()}` : "";
+  const excelSerialToDate = s => {
+    if (!s) return null; if (s instanceof Date) return s;
+    const n = Number(s); if (!isNaN(n) && n > 20000) return new Date(Math.round((n - 25569) * 86400 * 1000));
+    const d = new Date(s); return isNaN(d.getTime()) ? null : d;
+  };
 
-  const TIPOS = { VA: "Vacaciones Anuales", VP: "Vacaciones Profilácticas", I: "Incapacidad Médica" };
-
-    // ============================================================
-  // 4. PARSER DEL EXCEL (Unificación total por persona)
+  // ============================================================
+  // 4. LECTURA DEL EXCEL (A prueba de balas)
   // ============================================================
   function parseWorkbook(wb) {
-    const sheetName = wb.SheetNames.find(n => /ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE/i.test(n)) || wb.SheetNames[0];
-    const ws = wb.Sheets[sheetName];
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    // Leemos el Excel como matriz
     const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true });
 
-    let headerRow = -1;
-    for (let i = 0; i < rows.length; i++) {
-      if (rows[i] && rows[i].some(c => norm(c).includes("NOMBRE COMPLETO DEL EMPLEADO"))) { 
-        headerRow = i; 
-        break; 
-      }
-    }
-    if (headerRow === -1) throw new Error("No se encontró la fila de nombres.");
+    // Buscar la fila que dice NOMBRE
+    let headerRow = rows.findIndex(r => r && r.some(c => norm(c).includes("NOMBRE COMPLETO")));
+    if (headerRow === -1) throw new Error("No se encontró la columna de nombres.");
 
     const headers = rows[headerRow].map(h => norm(h));
     const colNombre = headers.findIndex(h => h.includes("NOMBRE COMPLETO"));
-    const colArea   = headers.findIndex(h => h.includes("SALA") || h.includes("DEPTO") || h.includes("SERVICIO") || h.includes("AREA"));
-
-    // Buscar la fila de fechas exactas (buscando hasta 6 filas hacia arriba)
+    const colArea = headers.findIndex(h => h.includes("SALA") || h.includes("DEPTO") || h.includes("SERVICIO") || h.includes("AREA"));
+    
+    // Buscar la fila de fechas reales (buscando hasta 6 filas arriba de los nombres)
     let fechaRow = null;
     for (let r = headerRow - 1; r >= Math.max(0, headerRow - 6); r--) {
-      if (rows[r] && rows[r].length > colArea) {
-        const testDate = excelSerialToDate(rows[r][colArea + 1]);
-        if (testDate) { fechaRow = rows[r]; break; }
+      if (rows[r] && rows[r][colArea + 1] && excelSerialToDate(rows[r][colArea + 1])) {
+        fechaRow = rows[r]; break;
       }
     }
 
@@ -96,14 +73,14 @@
     let colDiaFin = headers.findIndex(h => h.includes("TOTAL DIAS"));
     if (colDiaFin < 0) colDiaFin = colDiaIni + 30;
 
-    // Diccionario para agrupar a la persona sin importar cuántas filas o bloques tenga
     const personasMap = new Map();
 
+    // Recorremos todas las filas del Excel
     for (let i = headerRow + 1; i < rows.length; i++) {
       const r = rows[i];
       if (!r) continue;
       const nombre = (r[colNombre] || "").toString().trim();
-      if (!nombre || /TOTAL|SUBTOTAL|FIRMA|JEFE/i.test(nombre)) continue;
+      if (!nombre || /TOTAL|SUBTOTAL|FIRMA/i.test(nombre)) continue;
       
       const nombreKey = norm(nombre);
       const area = (r[colArea] || "").toString().trim();
@@ -112,51 +89,42 @@
         personasMap.set(nombreKey, { nombre: norm(nombre), area: norm(area), dias: [] });
       }
 
-      const persona = personasMap.get(nombreKey);
+      const p = personasMap.get(nombreKey);
 
+      // Buscar sus días VA, VP, I
       for (let c = colDiaIni; c <= colDiaFin; c++) {
-        let rawVal = r[c];
-        if (rawVal && typeof rawVal === 'object') rawVal = rawVal.v !== undefined ? rawVal.v : rawVal.w;
-        const val = norm(rawVal);
+        let val = r[c];
+        if (val && typeof val === 'object') val = val.v !== undefined ? val.v : val.w;
+        val = norm(val);
         
-        if (TIPOS[val]) {
-          let fecha = null;
-          // Tomamos la fecha real de la cabecera de esa columna
-          if (fechaRow && fechaRow[c]) {
-             fecha = excelSerialToDate(fechaRow[c]);
-          }
-          if (fecha) {
-            persona.dias.push({ tipo: val, fecha });
-          }
+        // Si la celda dice VA, VP o I, lo guardamos
+        if (TIPOS[val] && fechaRow && fechaRow[c]) {
+          const fecha = excelSerialToDate(fechaRow[c]);
+          if (fecha) p.dias.push({ tipo: val, fecha });
         }
       }
     }
 
     const registrosFinales = [];
 
-    // Procesar cada persona
+    // Agrupamos TODOS los días de la persona por tipo (VA, VP, I)
     for (const p of personasMap.values()) {
       if (p.dias.length === 0) continue;
 
-      // Separar los días por tipo (VA, VP, I)
       const porTipo = { VA: [], VP: [], I: [] };
-      p.dias.forEach(d => { if (porTipo[d.tipo]) porTipo[d.tipo].push(d.fecha); });
+      p.dias.forEach(d => porTipo[d.tipo].push(d.fecha));
 
-      // Crear un solo registro por tipo
       for (const [tipo, fechas] of Object.entries(porTipo)) {
         if (fechas.length === 0) continue;
 
-        // Ordenar fechas cronológicamente
+        // Ordenar fechas
         fechas.sort((a, b) => a - b);
-        
         const primeraFecha = fechas[0];
         const ultimaFecha = fechas[fechas.length - 1];
-        const diasTotales = fechas.length; // Suma total de días marcados
 
-        // Calcular fecha de entrada
+        // Calcular entrada (si es vacaciones, se salta el fin de semana)
         let fechaEntrada = addDays(ultimaFecha, 1);
-        // Si es vacaciones (VA/VP), la entrada se pasa al siguiente día hábil (Lunes)
-        if (tipo === 'VA' || tipo === 'VP') {
+        if (tipo !== 'I') {
             while (fechaEntrada.getDay() === 0 || fechaEntrada.getDay() === 6) {
                 fechaEntrada = addDays(fechaEntrada, 1);
             }
@@ -168,343 +136,205 @@
           tipo: tipo,
           fechaSalida: isoDate(primeraFecha),
           fechaEntrada: isoDate(fechaEntrada),
-          dias: diasTotales
+          dias: fechas.length // Total de días marcados
         });
       }
     }
-
     return registrosFinales;
   }
-  
-  // ============================================================
-  // 5. FUSIÓN SIN DUPLICADOS (por nombre + fecha salida + tipo)
-  // ============================================================
-  function mergeAusencias(existentes, nuevos) {
-    const map = new Map();
-    // Clave única: nombre | fechaSalida | tipo
-    const key = x => `${x.nombre}|${x.fechaSalida}|${x.tipo}`;
-    existentes.forEach(x => map.set(key(x), { ...x }));
-    let agregados = 0, actualizados = 0;
-    nuevos.forEach(x => {
-      const k = key(x);
-      if (map.has(k)) {
-        const prev = map.get(k);
-        // Actualizar días si cambió (sin duplicar)
-        if (prev.dias !== x.dias || prev.fechaEntrada !== x.fechaEntrada) {
-          map.set(k, { ...prev, dias: x.dias, fechaEntrada: x.fechaEntrada || prev.fechaEntrada });
-          actualizados++;
-        }
-      } else {
-        map.set(k, { ...x, id: crypto.randomUUID() });
-        agregados++;
-      }
-    });
-    return { lista: Array.from(map.values()), agregados, actualizados };
-  }
 
   // ============================================================
-  // 6. ESTADO "INCORPORADO" (si fechaEntrada <= hoy)
-  // ============================================================
-  function calcularEstado(x) {
-    if (!x.fechaEntrada) return "Activo";
-    const hoy = new Date(); hoy.setHours(0,0,0,0);
-    const fEnt = new Date(x.fechaEntrada + "T00:00:00");
-    return fEnt <= hoy ? "Incorporado" : "Activo";
-  }
-  function actualizarEstados() {
-    ausencias.forEach(x => { x.estado = calcularEstado(x); });
-  }
-
-  // ============================================================
-  // 7. PERSISTENCIA EN FIRESTORE
+  // 5. FIREBASE Y RENDERIZADO
   // ============================================================
   async function cargarDesdeFirebase() {
     const snap = await getDocs(collection(db, "ausentismo2026"));
     ausencias = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    actualizarEstados();
-  }
-  async function guardarEnFirebase(lista) {
-    // Estrategia: borrar colección y reescribir (consolidado)
-    // Para volúmenes pequeños/medianos es aceptable.
-    const snap = await getDocs(collection(db, "ausentismo2026"));
-    const batch = [];
-    snap.forEach(d => batch.push(deleteDoc(d.ref)));
-    await Promise.all(batch);
-    const writes = lista.map(x => {
-      const { id, ...data } = x;
-      return setDoc(doc(db, "ausentismo2026", id || crypto.randomUUID()), data);
-    });
-    await Promise.all(writes);
   }
 
-  // ============================================================
-  // 8. RENDERIZADO
-  // ============================================================
-  function listaFiltrada() {
-    return ausencias
-      .filter(x => !filtroArea || x.area === filtroArea)
-      .filter(x => !filtroEstado || x.estado === filtroEstado)
-      .filter(x => !filtroTexto || x.nombre.includes(filtroTexto))
-      .sort((a, b) => (a.nombre || "").localeCompare(b.nombre || "") || (a.fechaSalida || "").localeCompare(b.fechaSalida || ""));
+  async function guardarEnFirebase(listaLimpia) {
+    const snap = await getDocs(collection(db, "ausentismo2026"));
+    await Promise.all(snap.docs.map(d => deleteDoc(d.ref)));
+    await Promise.all(listaLimpia.map(x => {
+      const { id, ...data } = x;
+      return setDoc(doc(db, "ausentismo2026", crypto.randomUUID()), data);
+    }));
+  }
+
+  function calcularEstado(x) {
+    if (!x.fechaEntrada) return "Activo";
+    const hoy = new Date(); hoy.setHours(0,0,0,0);
+    return new Date(x.fechaEntrada + "T00:00:00") <= hoy ? "Incorporado" : "Activo";
   }
 
   function render() {
-    actualizarEstados();
-    const cont = document.getElementById("tabla");
-    const lista = listaFiltrada();
+    ausencias.forEach(x => x.estado = calcularEstado(x));
+    const lista = ausencias
+      .filter(x => (!filtroArea || x.area === filtroArea) && (!filtroEstado || x.estado === filtroEstado) && (!filtroTexto || x.nombre.includes(filtroTexto)))
+      .sort((a, b) => a.nombre.localeCompare(b.nombre));
 
-    // KPIs
-    const total = lista.length;
-    const activos = lista.filter(x => x.estado === "Activo").length;
-    const incorporados = lista.filter(x => x.estado === "Incorporado").length;
     const porTipo = { VA: 0, VP: 0, I: 0 };
-    lista.forEach(x => { porTipo[x.tipo] = (porTipo[x.tipo] || 0) + 1; });
+    lista.forEach(x => porTipo[x.tipo]++);
+    
     document.getElementById("kpis").innerHTML = `
-      <div class="kpi"><b>${total}</b><span>Registros</span></div>
-      <div class="kpi kpi-activo"><b>${activos}</b><span>Activos (en ausencia)</span></div>
-      <div class="kpi kpi-incorp"><b>${incorporados}</b><span>Incorporados</span></div>
+      <div class="kpi"><b>${lista.length}</b><span>Registros</span></div>
+      <div class="kpi kpi-incorp"><b>${lista.filter(x => x.estado === "Incorporado").length}</b><span>Incorporados</span></div>
       <div class="kpi"><b>${porTipo.VA}</b><span>VA</span></div>
       <div class="kpi"><b>${porTipo.VP}</b><span>VP</span></div>
       <div class="kpi"><b>${porTipo.I}</b><span>I</span></div>
     `;
 
     if (!lista.length) {
-      cont.innerHTML = `<p class="empty">No hay registros. Sube el archivo mensual del ausentismo.</p>`;
+      document.getElementById("tabla").innerHTML = `<p style="text-align:center;color:#666;padding:20px;">No hay registros.</p>`;
       return;
     }
 
-    const rows = lista.map(x => {
-      const badge = x.estado === "Incorporado"
-        ? `<span class="badge badge-incorp">Incorporado</span>`
-        : `<span class="badge badge-activo">Activo</span>`;
-      return `<tr class="${x.estado === 'Incorporado' ? 'fila-incorp' : ''}">
-        <td>${x.nombre}</td>
-        <td>${x.area || "—"}</td>
-        <td>${fmtDate(new Date(x.fechaSalida + "T00:00:00"))}</td>
-        <td>${fmtDate(new Date(x.fechaEntrada + "T00:00:00"))}</td>
-        <td><span class="tipo tipo-${x.tipo}">${x.tipo}</span> ${TIPOS[x.tipo] || ""}</td>
-        <td class="num">${x.dias}</td>
-        <td>${badge}</td>
-      </tr>`;
-    }).join("");
-
-    cont.innerHTML = `
+    document.getElementById("tabla").innerHTML = `
       <table>
-        <thead>
-          <tr>
-            <th>Nombre completo</th>
-            <th>Área / Servicio</th>
-            <th>Fecha salida</th>
-            <th>Fecha entrada</th>
-            <th>Tipo de ausentismo</th>
-            <th>Días gozados</th>
-            <th>Estado</th>
-          </tr>
-        </thead>
-        <tbody>${rows}</tbody>
+        <thead><tr><th>Nombre</th><th>Área</th><th>Salida</th><th>Entrada</th><th>Tipo</th><th>Días</th><th>Estado</th></tr></thead>
+        <tbody>
+          ${lista.map(x => `
+            <tr class="${x.estado === 'Incorporado' ? 'fila-incorp' : ''}">
+              <td>${x.nombre}</td><td>${x.area || "—"}</td>
+              <td>${fmtDate(new Date(x.fechaSalida + "T00:00:00"))}</td>
+              <td>${fmtDate(new Date(x.fechaEntrada + "T00:00:00"))}</td>
+              <td><span class="tipo tipo-${x.tipo}">${x.tipo}</span></td>
+              <td class="num">${x.dias}</td>
+              <td>${x.estado === "Incorporado" ? '<span class="badge badge-incorp">Incorporado</span>' : '<span class="badge badge-activo">Activo</span>'}</td>
+            </tr>
+          `).join("")}
+        </tbody>
       </table>`;
-
-    // Poblar filtro de áreas
+      
     const areas = [...new Set(ausencias.map(x => x.area).filter(Boolean))].sort();
     const sel = document.getElementById("filtroArea");
-    const cur = sel.value;
-    sel.innerHTML = `<option value="">Todas las áreas</option>` +
-      areas.map(a => `<option value="${a}" ${a===cur?"selected":""}>${a}</option>`).join("");
+    sel.innerHTML = `<option value="">Todas las áreas</option>` + areas.map(a => `<option value="${a}" ${a===filtroArea?"selected":""}>${a}</option>`).join("");
   }
 
   // ============================================================
-  // 9. EVENTOS UI
+  // 6. EVENTO DE SUBIDA (Anti-duplicados estricto)
   // ============================================================
   document.getElementById("file").addEventListener("change", async (e) => {
-    const f = e.target.files[0];
-    if (!f) return;
+    const f = e.target.files[0]; if (!f) return;
     const msg = document.getElementById("msg");
-    msg.textContent = "Procesando archivo…";
-    msg.className = "msg info";
+    msg.textContent = "Procesando archivo…"; msg.className = "msg info";
     try {
       const buf = await f.arrayBuffer();
       const wb = XLSX.read(buf, { type: "array", cellDates: false });
+      
+      // 1. Leer nuevos datos (ya vienen agrupados por persona)
       const nuevos = parseWorkbook(wb);
-      if (!nuevos.length) throw new Error("No se encontraron ausencias válidas (VA, VP, I) en el archivo.");
+      if (nuevos.length === 0) throw new Error("No se encontraron ausencias en el archivo.");
 
-      // Traer lo existente desde Firestore y fusionar
+      // 2. Traer existentes
       await cargarDesdeFirebase();
-      const { lista, agregados, actualizados } = mergeAusencias(ausencias, nuevos);
-      ausencias = lista;
-      actualizarEstados();
-      await guardarEnFirebase(ausencias);
 
-      msg.textContent = `✅ Archivo procesado: ${nuevos.length} ausencias leídas · ${agregados} nuevas · ${actualizados} actualizadas · ${ausencias.length} totales consolidadas.`;
-      msg.className = "msg ok";
+      // 3. LA SOLUCIÓN AL DUPLICADO:
+      // Creamos un mapa usando el NOMBRE y el TIPO como llave única.
+      // Si el nombre ya existe, lo sobrescribimos.
+      const mapaMaestro = new Map();
+      
+      // Cargar existentes
+      ausencias.forEach(x => mapaMaestro.set(`${x.nombre}|${x.tipo}`, x));
+      
+      // Actualizar con los nuevos
+      let agregados = 0, actualizados = 0;
+      nuevos.forEach(x => {
+        const key = `${x.nombre}|${x.tipo}`;
+        if (mapaMaestro.has(key)) {
+          // Si ya existe, mantiene el ID pero actualiza los días y fechas
+          mapaMaestro.set(key, { ...x, id: mapaMaestro.get(key).id }); 
+          actualizados++;
+        } else {
+          mapaMaestro.set(key, { ...x, id: crypto.randomUUID() });
+          agregados++;
+        }
+      });
+
+      ausencias = Array.from(mapaMaestro.values());
+      
+      // 4. Guardar en Firebase
+      await guardarEnFirebase(ausencias);
       render();
+
+      msg.textContent = `✅ Procesado: ${nuevos.length} personas leídas · ${agregados} nuevas · ${actualizados} actualizadas. Total: ${ausencias.length}`;
+      msg.className = "msg ok";
     } catch (err) {
       console.error(err);
-      msg.textContent = "❌ Error: " + err.message;
-      msg.className = "msg error";
-    } finally {
-      e.target.value = "";
-    }
+      msg.textContent = "❌ Error: " + err.message; msg.className = "msg error";
+    } finally { e.target.value = ""; }
   });
 
   document.getElementById("filtroArea").addEventListener("change", e => { filtroArea = e.target.value; render(); });
   document.getElementById("filtroEstado").addEventListener("change", e => { filtroEstado = e.target.value; render(); });
   document.getElementById("filtroTexto").addEventListener("input", e => { filtroTexto = norm(e.target.value); render(); });
+  document.getElementById("btnRecargar").addEventListener("click", async () => { await cargarDesdeFirebase(); render(); });
 
   document.getElementById("btnImprimir").addEventListener("click", () => {
     const contenido = document.getElementById("printArea").innerHTML;
     const win = window.open("", "_blank");
-    win.document.write(`
-      <html><head><title>Control de Ausentismo 2026</title>
-      <style>
-        body{font-family:Arial,sans-serif;padding:20px;color:#111}
-        h1{font-size:16px;text-align:center;margin:0}
-        h2{font-size:13px;text-align:center;font-weight:normal;margin:4px 0 16px}
-        table{width:100%;border-collapse:collapse;font-size:11px}
-        th,td{border:1px solid #444;padding:4px 6px;text-align:left}
-        th{background:#e8eef7}
-        .num{text-align:right}
-        .badge{padding:1px 6px;border-radius:8px;font-size:10px}
-        .badge-incorp{background:#c8e6c9;color:#1b5e20}
-        .badge-activo{background:#fff9c4;color:#827717}
-        .tipo{padding:1px 5px;border-radius:6px;font-size:10px;font-weight:bold}
-        .tipo-VA{background:#bbdefb}
-        .tipo-VP{background:#d1c4e9}
-        .tipo-I{background:#ffcdd2}
-        .kpis{display:flex;gap:16px;margin-bottom:12px;font-size:11px}
-        .kpi{border:1px solid #999;padding:6px 10px;border-radius:6px;text-align:center}
-        .kpi b{display:block;font-size:16px}
-        .fila-incorp{background:#f1f8e9}
-        .empty{text-align:center;color:#666;font-style:italic}
-      </style></head><body>
-      <h1>SECRETARÍA DE SALUD PÚBLICA DE HONDURAS</h1>
-      <h2>Hospital "Dr. Salvador Paredes" — Departamento de Recursos Humanos<br>Control de Ausentismo 2026</h2>
-      ${contenido}
-      <p style="margin-top:16px;font-size:10px;text-align:right">Generado: ${new Date().toLocaleString("es-HN")}</p>
-      </body></html>`);
-    win.document.close();
-    win.focus();
-    setTimeout(() => win.print(), 400);
+    win.document.write(`<html><head><title>Ausentismo</title><style>body{font-family:Arial;padding:20px}table{width:100%;border-collapse:collapse;font-size:11px}th,td{border:1px solid #444;padding:4px}th{background:#eee}.num{text-align:right}.fila-incorp{background:#f1f8e9}</style></head><body><h1>Hospital Dr. Salvador Paredes</h1><h2>Control de Ausentismo</h2>${contenido}</body></html>`);
+    win.document.close(); win.focus(); setTimeout(() => win.print(), 400);
   });
 
-  document.getElementById("btnRecargar").addEventListener("click", async () => {
-    await cargarDesdeFirebase();
-    render();
-  });
-
-  // ============================================================
-  // 10. ARRANQUE
-  // ============================================================
+  // Arranque
   (async () => {
-    try {
-      await cargarDesdeFirebase();
-      render();
-      const msg = document.getElementById("msg");
-      msg.textContent = `Conectado a Firestore · ${ausencias.length} registros cargados.`;
-      msg.className = "msg ok";
-    } catch (err) {
-      console.error(err);
-      const msg = document.getElementById("msg");
-      msg.textContent = "⚠️ Revisa tu configuración de Firebase: " + err.message;
-      msg.className = "msg error";
-    }
+    await cargarDesdeFirebase(); render();
+    document.getElementById("msg").textContent = `Conectado · ${ausencias.length} registros cargados.`;
+    document.getElementById("msg").className = "msg ok";
   })();
 </script>
-
 <style>
-  :root{
-    --bg:#f5f7fb; --card:#ffffff; --ink:#1c2333; --muted:#6b7280;
-    --primary:#0d6efd; --primary-d:#0a58ca; --border:#e3e8f0;
-    --ok:#198754; --err:#dc3545; --warn:#ffc107;
-  }
-  *{box-sizing:border-box}
-  body{margin:0;font-family:"Segoe UI",Roboto,Arial,sans-serif;background:var(--bg);color:var(--ink)}
-  header{background:linear-gradient(135deg,#0d6efd,#0a4bb5);color:#fff;padding:18px 24px;box-shadow:0 2px 8px rgba(0,0,0,.08)}
-  header h1{margin:0;font-size:18px}
-  header p{margin:2px 0 0;font-size:12px;opacity:.85}
+  :root{--primary:#0d6efd;--border:#e3e8f0;--bg:#f5f7fb;--ok:#198754}
+  body{margin:0;font-family:"Segoe UI",Arial,sans-serif;background:var(--bg);color:#1c2333}
+  header{background:linear-gradient(135deg,#0d6efd,#0a4bb5);color:#fff;padding:18px 24px}
   main{max-width:1200px;margin:20px auto;padding:0 16px}
-  .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:18px;margin-bottom:16px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
-  .card h2{margin:0 0 12px;font-size:15px}
-  .upload-row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-  input[type=file]{padding:10px;border:2px dashed var(--primary);border-radius:8px;background:#f0f6ff;cursor:pointer;font-size:13px}
-  button{padding:10px 16px;border:none;border-radius:8px;background:var(--primary);color:#fff;font-weight:600;cursor:pointer;font-size:13px;transition:.15s}
-  button:hover{background:var(--primary-d)}
+  .card{background:#fff;border:1px solid var(--border);border-radius:12px;padding:18px;margin-bottom:16px}
+  .upload-row{display:flex;gap:12px;align-items:center}
+  input[type=file]{padding:10px;border:2px dashed var(--primary);border-radius:8px}
+  button{padding:10px 16px;border:none;border-radius:8px;background:var(--primary);color:#fff;font-weight:600;cursor:pointer}
   button.ghost{background:#fff;color:var(--primary);border:1px solid var(--primary)}
-  .msg{margin-top:10px;font-size:13px;padding:8px 12px;border-radius:8px}
-  .msg.info{background:#e7f1ff;color:#0a4bb5}
-  .msg.ok{background:#e6f4ea;color:var(--ok)}
-  .msg.error{background:#fdecea;color:var(--err)}
-  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px;margin-bottom:14px}
-  .kpi{background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:10px;text-align:center}
+  .msg{margin-top:10px;font-size:13px;padding:8px;border-radius:8px;background:#e7f1ff}
+  .msg.ok{background:#e6f4ea;color:var(--ok)} .msg.error{background:#fdecea;color:#dc3545}
+  .kpis{display:flex;gap:10px;margin-bottom:14px}
+  .kpi{background:#f8fafc;border:1px solid var(--border);padding:10px;border-radius:10px;text-align:center;flex:1}
   .kpi b{display:block;font-size:20px;color:var(--primary)}
-  .kpi span{font-size:11px;color:var(--muted)}
-  .kpi-activo b{color:#b58900}
   .kpi-incorp b{color:var(--ok)}
-  .filtros{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px}
-  .filtros input,.filtros select{padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:13px;background:#fff;min-width:160px}
+  .filtros{display:flex;gap:10px;margin-bottom:12px}
+  .filtros input,.filtros select{padding:8px;border:1px solid var(--border);border-radius:8px}
   table{width:100%;border-collapse:collapse;font-size:13px}
-  th,td{border-bottom:1px solid var(--border);padding:8px 10px;text-align:left;vertical-align:middle}
-  th{background:#f1f5fb;font-size:11px;text-transform:uppercase;letter-spacing:.4px;color:#445;position:sticky;top:0}
-  .num{text-align:right;font-variant-numeric:tabular-nums}
-  tr.fila-incorp{background:#f6fbf3}
-  tr:hover{background:#f8fafc}
-  .badge{padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600}
-  .badge-incorp{background:#d4edda;color:#155724}
-  .badge-activo{background:#fff3cd;color:#856404}
+  th,td{border-bottom:1px solid var(--border);padding:8px;text-align:left}
+  th{background:#f1f5fb;font-size:11px;text-transform:uppercase}
+  .num{text-align:right} tr.fila-incorp{background:#f6fbf3}
+  .badge{padding:2px 8px;border-radius:10px;font-size:11px}
+  .badge-incorp{background:#d4edda;color:#155724} .badge-activo{background:#fff3cd;color:#856404}
   .tipo{padding:2px 7px;border-radius:6px;font-size:11px;font-weight:700}
-  .tipo-VA{background:#cfe2ff;color:#084298}
-  .tipo-VP{background:#e2d9f3;color:#432874}
-  .tipo-I{background:#f8d7da;color:#842029}
-  .empty{text-align:center;color:var(--muted);padding:24px;font-style:italic}
-  @media print{
-    header,.filtros,.upload-row,.no-print{display:none!important}
-    body{background:#fff}
-    .card{border:none;box-shadow:none;padding:0}
-    table{font-size:11px}
-    th{background:#eef3fb!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}
-    .badge,.tipo{-webkit-print-color-adjust:exact;print-color-adjust:exact}
-  }
+  .tipo-VA{background:#cfe2ff} .tipo-VP{background:#e2d9f3} .tipo-I{background:#f8d7da}
 </style>
 </head>
 <body>
-
 <header>
-  <h1>Control de Ausentismo 2026 — Hospital "Dr. Salvador Paredes"</h1>
-  <p>Secretaría de Salud Pública de Honduras · Departamento de Recursos Humanos</p>
+  <h1>Control de Ausentismo — Hospital "Dr. Salvador Paredes"</h1>
 </header>
-
 <main>
   <div class="card">
-    <h2>📤 Subir archivo mensual (formato oficial)</h2>
+    <h2>📤 Subir archivo mensual</h2>
     <div class="upload-row">
       <input type="file" id="file" accept=".xlsx,.xls">
-      <button id="btnRecargar" class="ghost">🔄 Recargar desde Firestore</button>
+      <button id="btnRecargar" class="ghost">🔄 Recargar</button>
     </div>
     <div id="msg" class="msg"></div>
-    <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
-      El sistema lee las columnas de días, detecta bloques contiguos <b>VA</b>, <b>VP</b> e <b>I</b>,
-      calcula fechas de salida/entrada y días gozados. Los registros se consolidan sin duplicar
-      (clave: nombre + fecha salida + tipo).
-    </p>
   </div>
-
   <div class="card">
     <h2>📊 Panel consolidado</h2>
     <div id="kpis" class="kpis"></div>
-    <div class="filtros no-print">
-      <input type="text" id="filtroTexto" placeholder="Buscar por nombre…">
+    <div class="filtros">
+      <input type="text" id="filtroTexto" placeholder="Buscar nombre…">
       <select id="filtroArea"><option value="">Todas las áreas</option></select>
-      <select id="filtroEstado">
-        <option value="">Todos los estados</option>
-        <option value="Activo">Activos</option>
-        <option value="Incorporado">Incorporados</option>
-      </select>
-      <button id="btnImprimir">🖨️ Imprimir cuadro</button>
+      <select id="filtroEstado"><option value="">Todos</option><option value="Activo">Activos</option><option value="Incorporado">Incorporados</option></select>
+      <button id="btnImprimir">🖨️ Imprimir</button>
     </div>
-    <div id="printArea">
-      <div id="tabla"></div>
-    </div>
+    <div id="printArea"><div id="tabla"></div></div>
   </div>
 </main>
-
 </body>
 </html>
