@@ -11,10 +11,10 @@
     from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
   // ============================================================
-  // 1. CONFIGURACIÓN DE FIREBASE (Reemplaza con tus datos)
+  // 1. CONFIGURACIÓN DE FIREBASE
   // ============================================================
   const firebaseConfig = {
-   apiKey: "AIzaSyDYNYxxKXREvKUl0puhjQJf_VWGpLpIU9k",
+    apiKey: "AIzaSyDYNYxxKXREvKUl0puhjQJf_VWGpLpIU9k",
   authDomain: "recursos-humanos-hsp.firebaseapp.com",
   projectId: "recursos-humanos-hsp",
   storageBucket: "recursos-humanos-hsp.firebasestorage.app",
@@ -46,14 +46,12 @@
   };
 
   // ============================================================
-  // 4. LECTURA DEL EXCEL (A prueba de balas)
+  // 4. LECTURA DEL EXCEL
   // ============================================================
   function parseWorkbook(wb) {
     const ws = wb.Sheets[wb.SheetNames[0]];
-    // Leemos el Excel como matriz
     const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true });
 
-    // Buscar la fila que dice NOMBRE
     let headerRow = rows.findIndex(r => r && r.some(c => norm(c).includes("NOMBRE COMPLETO")));
     if (headerRow === -1) throw new Error("No se encontró la columna de nombres.");
 
@@ -61,7 +59,6 @@
     const colNombre = headers.findIndex(h => h.includes("NOMBRE COMPLETO"));
     const colArea = headers.findIndex(h => h.includes("SALA") || h.includes("DEPTO") || h.includes("SERVICIO") || h.includes("AREA"));
     
-    // Buscar la fila de fechas reales (buscando hasta 6 filas arriba de los nombres)
     let fechaRow = null;
     for (let r = headerRow - 1; r >= Math.max(0, headerRow - 6); r--) {
       if (rows[r] && rows[r][colArea + 1] && excelSerialToDate(rows[r][colArea + 1])) {
@@ -75,7 +72,6 @@
 
     const personasMap = new Map();
 
-    // Recorremos todas las filas del Excel
     for (let i = headerRow + 1; i < rows.length; i++) {
       const r = rows[i];
       if (!r) continue;
@@ -91,38 +87,57 @@
 
       const p = personasMap.get(nombreKey);
 
-      // Buscar sus días VA, VP, I
       for (let c = colDiaIni; c <= colDiaFin; c++) {
         let val = r[c];
         if (val && typeof val === 'object') val = val.v !== undefined ? val.v : val.w;
         val = norm(val);
         
-        // Si la celda dice VA, VP o I, lo guardamos
         if (TIPOS[val] && fechaRow && fechaRow[c]) {
           const fecha = excelSerialToDate(fechaRow[c]);
-          if (fecha) p.dias.push({ tipo: val, fecha });
+          if (fecha) p.dias.push({ tipo: val, fecha: isoDate(fecha) });
         }
       }
     }
 
-    const registrosFinales = [];
+    return Array.from(personasMap.values());
+  }
 
-    // Agrupamos TODOS los días de la persona por tipo (VA, VP, I)
-    for (const p of personasMap.values()) {
-      if (p.dias.length === 0) continue;
+  // ============================================================
+  // 5. FIREBASE Y LÓGICA DE ACUMULACIÓN
+  // ============================================================
+  async function cargarDesdeFirebase() {
+    const snap = await getDocs(collection(db, "ausentismo2026"));
+    // La base de datos ahora guarda el "historial" de días por persona
+    ausencias = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  }
 
-      const porTipo = { VA: [], VP: [], I: [] };
-      p.dias.forEach(d => porTipo[d.tipo].push(d.fecha));
+  async function guardarEnFirebase(lista) {
+    const snap = await getDocs(collection(db, "ausentismo2026"));
+    await Promise.all(snap.docs.map(d => deleteDoc(d.ref)));
+    await Promise.all(lista.map(x => setDoc(doc(db, "ausentismo2026", x.id), x)));
+  }
 
-      for (const [tipo, fechas] of Object.entries(porTipo)) {
-        if (fechas.length === 0) continue;
+  // Función para calcular la tabla visual a partir del historial de días
+  function procesarHistorial() {
+    const registrosTabla = [];
 
-        // Ordenar fechas
-        fechas.sort((a, b) => a - b);
+    ausencias.forEach(persona => {
+      // Agrupar los días por tipo
+      const porTipo = { VA: new Set(), VP: new Set(), I: new Set() };
+      
+      persona.dias.forEach(d => {
+        if (porTipo[d.tipo]) porTipo[d.tipo].add(d.fecha);
+      });
+
+      for (const [tipo, fechasSet] of Object.entries(porTipo)) {
+        if (fechasSet.size === 0) continue;
+
+        // Convertir a fechas reales y ordenar
+        const fechas = Array.from(fechasSet).map(f => new Date(f + "T12:00:00")).sort((a, b) => a - b);
         const primeraFecha = fechas[0];
         const ultimaFecha = fechas[fechas.length - 1];
 
-        // Calcular entrada (si es vacaciones, se salta el fin de semana)
+        // La entrada es el día siguiente. Si es vacaciones y cae fin de semana, pasa a lunes.
         let fechaEntrada = addDays(ultimaFecha, 1);
         if (tipo !== 'I') {
             while (fechaEntrada.getDay() === 0 || fechaEntrada.getDay() === 6) {
@@ -130,60 +145,48 @@
             }
         }
 
-        registrosFinales.push({
-          nombre: p.nombre,
-          area: p.area,
+        // Calcular estado
+        const hoy = new Date(); hoy.setHours(0,0,0,0);
+        const estado = fechaEntrada <= hoy ? "Incorporado" : "Activo";
+
+        registrosTabla.push({
+          nombre: persona.nombre,
+          area: persona.area,
           tipo: tipo,
           fechaSalida: isoDate(primeraFecha),
           fechaEntrada: isoDate(fechaEntrada),
-          dias: fechas.length // Total de días marcados
+          dias: fechas.length,
+          estado: estado
         });
       }
-    }
-    return registrosFinales;
+    });
+
+    return registrosTabla;
   }
 
   // ============================================================
-  // 5. FIREBASE Y RENDERIZADO
+  // 6. RENDERIZADO
   // ============================================================
-  async function cargarDesdeFirebase() {
-    const snap = await getDocs(collection(db, "ausentismo2026"));
-    ausencias = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-  }
-
-  async function guardarEnFirebase(listaLimpia) {
-    const snap = await getDocs(collection(db, "ausentismo2026"));
-    await Promise.all(snap.docs.map(d => deleteDoc(d.ref)));
-    await Promise.all(listaLimpia.map(x => {
-      const { id, ...data } = x;
-      return setDoc(doc(db, "ausentismo2026", crypto.randomUUID()), data);
-    }));
-  }
-
-  function calcularEstado(x) {
-    if (!x.fechaEntrada) return "Activo";
-    const hoy = new Date(); hoy.setHours(0,0,0,0);
-    return new Date(x.fechaEntrada + "T00:00:00") <= hoy ? "Incorporado" : "Activo";
-  }
-
   function render() {
-    ausencias.forEach(x => x.estado = calcularEstado(x));
-    const lista = ausencias
+    const listaTabla = procesarHistorial();
+    
+    // Aplicar filtros
+    const listaFiltrada = listaTabla
       .filter(x => (!filtroArea || x.area === filtroArea) && (!filtroEstado || x.estado === filtroEstado) && (!filtroTexto || x.nombre.includes(filtroTexto)))
       .sort((a, b) => a.nombre.localeCompare(b.nombre));
 
     const porTipo = { VA: 0, VP: 0, I: 0 };
-    lista.forEach(x => porTipo[x.tipo]++);
+    listaFiltrada.forEach(x => porTipo[x.tipo]++);
     
     document.getElementById("kpis").innerHTML = `
-      <div class="kpi"><b>${lista.length}</b><span>Registros</span></div>
-      <div class="kpi kpi-incorp"><b>${lista.filter(x => x.estado === "Incorporado").length}</b><span>Incorporados</span></div>
+      <div class="kpi"><b>${listaFiltrada.length}</b><span>Registros</span></div>
+      <div class="kpi kpi-incorp"><b>${listaFiltrada.filter(x => x.estado === "Incorporado").length}</b><span>Incorporados</span></div>
       <div class="kpi"><b>${porTipo.VA}</b><span>VA</span></div>
       <div class="kpi"><b>${porTipo.VP}</b><span>VP</span></div>
       <div class="kpi"><b>${porTipo.I}</b><span>I</span></div>
     `;
 
-    if (!lista.length) {
+    if (!listaFiltrada.length) {
       document.getElementById("tabla").innerHTML = `<p style="text-align:center;color:#666;padding:20px;">No hay registros.</p>`;
       return;
     }
@@ -192,11 +195,11 @@
       <table>
         <thead><tr><th>Nombre</th><th>Área</th><th>Salida</th><th>Entrada</th><th>Tipo</th><th>Días</th><th>Estado</th></tr></thead>
         <tbody>
-          ${lista.map(x => `
+          ${listaFiltrada.map(x => `
             <tr class="${x.estado === 'Incorporado' ? 'fila-incorp' : ''}">
               <td>${x.nombre}</td><td>${x.area || "—"}</td>
-              <td>${fmtDate(new Date(x.fechaSalida + "T00:00:00"))}</td>
-              <td>${fmtDate(new Date(x.fechaEntrada + "T00:00:00"))}</td>
+              <td>${fmtDate(new Date(x.fechaSalida + "T12:00:00"))}</td>
+              <td>${fmtDate(new Date(x.fechaEntrada + "T12:00:00"))}</td>
               <td><span class="tipo tipo-${x.tipo}">${x.tipo}</span></td>
               <td class="num">${x.dias}</td>
               <td>${x.estado === "Incorporado" ? '<span class="badge badge-incorp">Incorporado</span>' : '<span class="badge badge-activo">Activo</span>'}</td>
@@ -205,13 +208,13 @@
         </tbody>
       </table>`;
       
-    const areas = [...new Set(ausencias.map(x => x.area).filter(Boolean))].sort();
+    const areas = [...new Set(listaTabla.map(x => x.area).filter(Boolean))].sort();
     const sel = document.getElementById("filtroArea");
     sel.innerHTML = `<option value="">Todas las áreas</option>` + areas.map(a => `<option value="${a}" ${a===filtroArea?"selected":""}>${a}</option>`).join("");
   }
 
   // ============================================================
-  // 6. EVENTO DE SUBIDA (Anti-duplicados estricto)
+  // 7. SUBIDA DE ARCHIVO Y ACUMULACIÓN
   // ============================================================
   document.getElementById("file").addEventListener("change", async (e) => {
     const f = e.target.files[0]; if (!f) return;
@@ -221,42 +224,52 @@
       const buf = await f.arrayBuffer();
       const wb = XLSX.read(buf, { type: "array", cellDates: false });
       
-      // 1. Leer nuevos datos (ya vienen agrupados por persona)
-      const nuevos = parseWorkbook(wb);
-      if (nuevos.length === 0) throw new Error("No se encontraron ausencias en el archivo.");
+      // 1. Leer el Excel actual (personas con sus días)
+      const nuevasPersonas = parseWorkbook(wb);
+      if (nuevasPersonas.length === 0) throw new Error("No se encontraron ausencias en el archivo.");
 
-      // 2. Traer existentes
+      // 2. Traer la base de datos
       await cargarDesdeFirebase();
-
-      // 3. LA SOLUCIÓN AL DUPLICADO:
-      // Creamos un mapa usando el NOMBRE y el TIPO como llave única.
-      // Si el nombre ya existe, lo sobrescribimos.
+      
       const mapaMaestro = new Map();
-      
-      // Cargar existentes
-      ausencias.forEach(x => mapaMaestro.set(`${x.nombre}|${x.tipo}`, x));
-      
-      // Actualizar con los nuevos
-      let agregados = 0, actualizados = 0;
-      nuevos.forEach(x => {
-        const key = `${x.nombre}|${x.tipo}`;
-        if (mapaMaestro.has(key)) {
-          // Si ya existe, mantiene el ID pero actualiza los días y fechas
-          mapaMaestro.set(key, { ...x, id: mapaMaestro.get(key).id }); 
-          actualizados++;
+      ausencias.forEach(p => mapaMaestro.set(p.nombre, p));
+
+      let nuevosRegistros = 0;
+      let diasAcumulados = 0;
+
+      // 3. ACUMULAR DÍAS (La magia para que Nov + Dic se sumen)
+      nuevasPersonas.forEach(np => {
+        const nombre = np.nombre;
+        if (mapaMaestro.has(nombre)) {
+          // Ya existe: le sumamos los días nuevos a su historial
+          const existente = mapaMaestro.get(nombre);
+          const diasSet = new Set(existente.dias.map(d => `${d.tipo}|${d.fecha}`)); // Evitar duplicar el mismo día
+          
+          np.dias.forEach(d => {
+             const keyDia = `${d.tipo}|${d.fecha}`;
+             if (!diasSet.has(keyDia)) {
+               existente.dias.push(d);
+               diasSet.add(keyDia);
+               diasAcumulados++;
+             }
+          });
+          // Actualizamos el área por si cambió
+          existente.area = np.area;
+          mapaMaestro.set(nombre, existente);
         } else {
-          mapaMaestro.set(key, { ...x, id: crypto.randomUUID() });
-          agregados++;
+          // Es nuevo en la base de datos
+          mapaMaestro.set(nombre, { ...np, id: crypto.randomUUID() });
+          nuevosRegistros++;
         }
       });
 
       ausencias = Array.from(mapaMaestro.values());
       
-      // 4. Guardar en Firebase
+      // 4. Guardar el historial limpio en Firebase
       await guardarEnFirebase(ausencias);
       render();
 
-      msg.textContent = `✅ Procesado: ${nuevos.length} personas leídas · ${agregados} nuevas · ${actualizados} actualizadas. Total: ${ausencias.length}`;
+      msg.textContent = `✅ Procesado: ${nuevasPersonas.length} personas leídas. ${nuevosRegistros} nuevas. Se sumaron ${diasAcumulados} días nuevos al historial.`;
       msg.className = "msg ok";
     } catch (err) {
       console.error(err);
@@ -279,7 +292,7 @@
   // Arranque
   (async () => {
     await cargarDesdeFirebase(); render();
-    document.getElementById("msg").textContent = `Conectado · ${ausencias.length} registros cargados.`;
+    document.getElementById("msg").textContent = `Conectado · ${ausencias.length} empleados en el historial.`;
     document.getElementById("msg").className = "msg ok";
   })();
 </script>
