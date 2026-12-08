@@ -32,17 +32,32 @@
   let filtroArea = "", filtroEstado = "", filtroTexto = "";
   const TIPOS = { VA: "Vacaciones Anuales", VP: "Vacaciones Profilácticas", I: "Incapacidad Médica" };
 
-  // ============================================================
+    // ============================================================
   // 3. UTILIDADES
   // ============================================================
   const norm = s => (s || "").toString().trim().toUpperCase().replace(/\s+/g, " ");
   const isoDate = d => d ? `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}` : "";
   const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
   const fmtDate = d => d ? `${String(d.getDate()).padStart(2,"0")}/${String(d.getMonth()+1).padStart(2,"0")}/${d.getFullYear()}` : "";
+  
+  // FORZAR MEDIODÍA: Esto evita que las fechas se retrasen un día por la zona horaria
+  const forzarMediodia = (d) => {
+    if (!d) return null;
+    const nueva = new Date(d);
+    nueva.setHours(12, 0, 0, 0); 
+    return nueva;
+  };
+
   const excelSerialToDate = s => {
-    if (!s) return null; if (s instanceof Date) return s;
-    const n = Number(s); if (!isNaN(n) && n > 20000) return new Date(Math.round((n - 25569) * 86400 * 1000));
-    const d = new Date(s); return isNaN(d.getTime()) ? null : d;
+    if (!s) return null; 
+    if (s instanceof Date) return forzarMediodia(s);
+    const n = Number(s); 
+    if (!isNaN(n) && n > 20000) {
+      const d = new Date(Math.round((n - 25569) * 86400 * 1000));
+      return forzarMediodia(d); // Le aplicamos el mediodía también a las fechas numéricas de Excel
+    }
+    const d = new Date(s); 
+    return isNaN(d.getTime()) ? null : forzarMediodia(d);
   };
 
   // ============================================================
@@ -93,6 +108,7 @@
         val = norm(val);
         
         if (TIPOS[val] && fechaRow && fechaRow[c]) {
+          // Al leer la fecha, la forzamos a mediodía
           const fecha = excelSerialToDate(fechaRow[c]);
           if (fecha) p.dias.push({ tipo: val, fecha: isoDate(fecha) });
         }
