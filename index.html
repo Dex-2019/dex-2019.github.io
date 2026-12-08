@@ -63,18 +63,24 @@
   const TIPOS = { VA: "Vacaciones Anuales", VP: "Vacaciones Profilácticas", I: "Incapacidad Médica" };
 
   // ============================================================
-  // 4. PARSER DEL EXCEL MENSUAL (formato oficial 2026)
+  // 4. PARSER DEL EXCEL MENSUAL (formato oficial 2026/2027)
   // ============================================================
   function parseWorkbook(wb) {
+    // Buscar la hoja por nombre de mes o usar la primera
     const sheetName = wb.SheetNames.find(n => /ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE/i.test(n)) || wb.SheetNames[0];
     const ws = wb.Sheets[sheetName];
-    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
+    
+    // Leer el archivo en crudo para evitar leer comentarios
+    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true });
 
     // Localizar fila de encabezados (NUM, NOMBRE COMPLETO, ...)
     let headerRow = -1;
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
-      if (r && r.some(c => norm(c).includes("NOMBRE COMPLETO DEL EMPLEADO"))) { headerRow = i; break; }
+      if (r && r.some(c => norm(c).includes("NOMBRE COMPLETO DEL EMPLEADO"))) { 
+        headerRow = i; 
+        break; 
+      }
     }
     if (headerRow === -1) throw new Error("No se encontró la fila de encabezados (NOMBRE COMPLETO DEL EMPLEADO).");
 
@@ -83,14 +89,19 @@
     const colArea   = headers.findIndex(h => h.includes("SALA") || h.includes("DEPTO") || h.includes("SERVICIO") || h.includes("AREA"));
     if (colNombre < 0) throw new Error("No se encontró la columna de nombres.");
 
-    // Columnas de días: desde colArea+1 (D) hasta la columna "TOTAL DIAS" o "Columna31"
+    // Columnas de días: desde colArea+1 hasta la columna "TOTAL DIAS" o "Columna31"
     let colDiaIni = colArea + 1;
     let colDiaFin = headers.findIndex(h => h.includes("TOTAL DIAS"));
     if (colDiaFin < 0) colDiaFin = headers.findIndex(h => h.includes("COLUMNA31"));
     if (colDiaFin < 0) colDiaFin = colDiaIni + 30;
 
-    // Leer fila de fechas (fila inmediatamente anterior a la de encabezados)
-    const fechaRow = rows[headerRow - 1] || [];
+    // La fila de fechas suele estar 2 filas arriba de los encabezados en tu formato
+    // (Fila 8: fechas numéricas, Fila 9: días de la semana, Fila 10: Encabezados)
+    let fechaRowIndex = headerRow - 1;
+    if (!rows[fechaRowIndex] || rows[fechaRowIndex][colDiaIni] === "") {
+        fechaRowIndex = headerRow - 2; // Intentar una fila más arriba
+    }
+    const fechaRow = rows[fechaRowIndex] || [];
 
     const registros = [];
     for (let i = headerRow + 1; i < rows.length; i++) {
@@ -104,20 +115,27 @@
       let bloque = null;
       const celdas = [];
       for (let c = colDiaIni; c <= colDiaFin; c++) {
-        const val = norm(r[c]);
-        const fecha = excelSerialToDate(fechaRow[c]) || excelSerialToDate(fechaRow[c]?.v);
+        // Forzamos a string y limpiamos. Esto ignora comentarios de Excel.
+        let rawVal = r[c];
+        if (rawVal && typeof rawVal === 'object') {
+             // Si SheetJS devuelve un objeto (por comentarios o formato), extraemos el valor real
+             rawVal = rawVal.v !== undefined ? rawVal.v : rawVal.w;
+        }
+        const val = norm(rawVal);
+        const fecha = excelSerialToDate(fechaRow[c]);
         celdas.push({ c, val, fecha });
       }
 
       for (let k = 0; k < celdas.length; k++) {
         const { val, fecha } = celdas[k];
+        // Verificamos si es un tipo válido exacto
         if (TIPOS[val]) {
           if (!bloque || bloque.tipo !== val) {
             if (bloque) registros.push(finalizarBloque(nombre, area, bloque, celdas, k));
             bloque = { tipo: val, inicioIdx: k };
           }
         } else if (bloque && val !== "") {
-          // valor distinto (número suelto, P, etc.) → cierra bloque
+          // Si encontramos un valor distinto (ej. un "P" o un número suelto), cerramos el bloque
           registros.push(finalizarBloque(nombre, area, bloque, celdas, k));
           bloque = null;
         }
@@ -125,24 +143,36 @@
       if (bloque) registros.push(finalizarBloque(nombre, area, bloque, celdas, celdas.length));
     }
 
-    // Limpiar registros con días <= 0
+    // Limpiar registros con días <= 0 o sin fechas válidas
     return registros.filter(x => x && x.dias > 0 && x.fechaSalida && x.fechaEntrada);
   }
 
   function finalizarBloque(nombre, area, bloque, celdas, finIdx) {
-    // finIdx = índice (en celdas) donde termina el bloque (exclusivo)
     const inicio = celdas[bloque.inicioIdx];
     const fin = celdas[finIdx - 1];
     if (!inicio || !fin) return null;
+
     // Días gozados: contar celdas no vacías dentro del bloque
     let dias = 0;
     for (let i = bloque.inicioIdx; i < finIdx; i++) {
       if (celdas[i].val) dias++;
     }
-    // Fechas
+
+    // Calcular fechas exactas
     let fSal = inicio.fecha;
+    // Si por algún motivo la celda de fecha está vacía, usamos un fallback basado en el día del mes
+    if (!fSal) {
+        // Asumiendo que la columna 1 es el día 1 del mes actual
+        const anio = new Date().getFullYear(); // O podrías extraerlo del título del Excel
+        const mes = new Date().getMonth(); 
+        fSal = new Date(anio, mes, bloque.inicioIdx + 1);
+    }
+    
     let fEnt = fin.fecha ? addDays(fin.fecha, 1) : null;
-    // Si no hay fecha en la fila de fechas, usar posición (asumiendo mes de 30)
+    if (!fEnt) {
+        fEnt = addDays(fSal, dias);
+    }
+
     return {
       nombre: norm(nombre),
       area: norm(area),
