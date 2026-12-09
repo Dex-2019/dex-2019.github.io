@@ -137,7 +137,7 @@
     await Promise.all(lista.map(x => setDoc(doc(db, "ausentismo2026", x.id), x)));
   }
 
-  // Función para calcular la tabla visual a partir del historial de días
+    // Función para calcular la tabla visual a partir del historial de días
   function procesarHistorial() {
     const registrosTabla = [];
 
@@ -154,27 +154,23 @@
 
         // Convertir a fechas reales y ordenar
         const fechas = Array.from(fechasSet).map(f => new Date(f + "T12:00:00")).sort((a, b) => a - b);
+        
+        // La primera fecha es el INICIO exacto
         const primeraFecha = fechas[0];
+        
+        // La última fecha es el FIN exacto (el último día que está de vacaciones/incapacidad)
         const ultimaFecha = fechas[fechas.length - 1];
 
-        // La entrada es el día siguiente. Si es vacaciones y cae fin de semana, pasa a lunes.
-        let fechaEntrada = addDays(ultimaFecha, 1);
-        if (tipo !== 'I') {
-            while (fechaEntrada.getDay() === 0 || fechaEntrada.getDay() === 6) {
-                fechaEntrada = addDays(fechaEntrada, 1);
-            }
-        }
-
-        // Calcular estado
+        // Calcular estado (si ya pasó la fecha de fin, está incorporado)
         const hoy = new Date(); hoy.setHours(0,0,0,0);
-        const estado = fechaEntrada <= hoy ? "Incorporado" : "Activo";
+        const estado = ultimaFecha < hoy ? "Incorporado" : "Activo";
 
         registrosTabla.push({
           nombre: persona.nombre,
           area: persona.area,
           tipo: tipo,
-          fechaSalida: isoDate(primeraFecha),
-          fechaEntrada: isoDate(fechaEntrada),
+          fechaSalida: isoDate(primeraFecha), // Primer día de vacaciones
+          fechaEntrada: isoDate(ultimaFecha), // Último día de vacaciones
           dias: fechas.length,
           estado: estado
         });
