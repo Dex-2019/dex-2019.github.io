@@ -137,7 +137,7 @@
     await Promise.all(lista.map(x => setDoc(doc(db, "ausentismo2026", x.id), x)));
   }
 
-    // Función para calcular la tabla visual a partir del historial de días
+      // Función para calcular la tabla visual a partir del historial de días
   function procesarHistorial() {
     const registrosTabla = [];
 
@@ -155,22 +155,32 @@
         // Convertir a fechas reales y ordenar
         const fechas = Array.from(fechasSet).map(f => new Date(f + "T12:00:00")).sort((a, b) => a - b);
         
-        // La primera fecha es el INICIO exacto
         const primeraFecha = fechas[0];
-        
-        // La última fecha es el FIN exacto (el último día que está de vacaciones/incapacidad)
         const ultimaFecha = fechas[fechas.length - 1];
 
-        // Calcular estado (si ya pasó la fecha de fin, está incorporado)
+        // LÓGICA DE REINTEGRO:
+        // 1. Sumamos 1 día al último día de ausencia
+        let fechaReintegro = addDays(ultimaFecha, 1);
+
+        // 2. Si es vacación (VA/VP), verificamos si el reintegro cae en fin de semana
+        if (tipo === 'VA' || tipo === 'VP') {
+            // Si cae sábado (6) o domingo (0), se recorre al lunes
+            while (fechaReintegro.getDay() === 0 || fechaReintegro.getDay() === 6) {
+                fechaReintegro = addDays(fechaReintegro, 1);
+            }
+        }
+        // Si es Incapacidad (I), se queda con el día siguiente tal cual (corrido).
+
+        // Calcular estado (si la fecha de reintegro ya pasó, está incorporado)
         const hoy = new Date(); hoy.setHours(0,0,0,0);
-        const estado = ultimaFecha < hoy ? "Incorporado" : "Activo";
+        const estado = fechaReintegro <= hoy ? "Incorporado" : "Activo";
 
         registrosTabla.push({
           nombre: persona.nombre,
           area: persona.area,
           tipo: tipo,
-          fechaSalida: isoDate(primeraFecha), // Primer día de vacaciones
-          fechaEntrada: isoDate(ultimaFecha), // Último día de vacaciones
+          fechaSalida: isoDate(primeraFecha),   // Primer día de ausencia
+          fechaEntrada: isoDate(fechaReintegro), // Día que se reintegra
           dias: fechas.length,
           estado: estado
         });
